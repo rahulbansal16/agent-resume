@@ -4,64 +4,102 @@
 [![npm](https://img.shields.io/npm/v/agent-resume.svg)](https://www.npmjs.com/package/agent-resume)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Your terminal comes back to the **same directory** and resumes the **same agent
-conversation** after a reboot.
+**Four panes open in one repo, a different Claude Code conversation in each.
+Reboot the machine. Every pane comes back to its own directory with its own
+conversation resumed, no picker.**
 
-Agent CLIs (`claude`, `codex`, …) resolve "continue the last session" by *global*
-recency, so with several terminals open, `claude --continue` can grab the wrong
-conversation. And after a reboot you lose both your working directory and your
-session. `agent-resume` fixes both by standing on `tmux` instead of reinventing it.
+## The problem: sessions are scoped to the directory, not the pane
 
-## Resume the last session, any agent
+Agent CLIs key their history off the working directory. `claude --continue` is
+documented as *"continue the most recent conversation in the current directory"*,
+and `claude --resume` opens a picker over that directory's sessions. That is the
+wrong granularity the moment you run more than one pane per repo:
 
-Just run the command — it resumes the last agent session you started in the
-current directory, whichever agent it was:
+- Four panes in `~/work/api`: one on tests, one on a migration, two debugging.
+  All four resolve to the same session list, so `--continue` in any of them
+  returns whichever conversation was touched last, not that pane's.
+- Reboot and every pane loses its working directory. Nothing recorded which pane
+  held which conversation, so restoring means `cd`-ing back and identifying
+  sessions in a picker by timestamp and first message. On this repo's directory
+  that picker has 89 entries.
+- Pick wrong and you have appended to a conversation that belongs to another
+  pane, with its own accumulated context and plan.
 
-```sh
-agent-resume            # resume the last session here (claude, codex, hermes, …)
-agent-resume claude     # resume the last claude session here
-agent-resume codex      # resume the last codex session
+Directory affinity is what the agent CLIs already do. **Pane affinity is the part
+that is missing, and it is exactly what a reboot destroys.**
+
+## What it does
+
+`agent-resume` gives each pane a session of its own and makes that binding
+survive a reboot. It stands on tmux rather than reinventing it:
+
+```
+tmux              keeps live sessions alive across detach/reattach   (the 95% case, free)
+tmux-resurrect    restores window layout + each pane's directory     (free)
+tmux-continuum    auto-saves, auto-restores when tmux starts         (free)
+agent shim        makes each restored pane resume ITS EXACT session  (the only custom part)
 ```
 
-`agent-resume` picks the right session for your directory and runs the agent's
-exact-id resume command — no picker and no remembering ids. For Claude, the shim
-records the id it assigns at launch. For Codex, which chooses its own id, the
-command reads the local session metadata and selects the newest interactive
-session whose recorded `cwd` matches the current directory.
+The binding is not a separate registry that can drift. resurrect already saves
+every pane's full launch command against that pane's coordinates, so the shim
+only has to make sure the session id is *inside* that command:
 
-```
-tmux              keeps live sessions alive on detach/reattach   (the 95% case, free)
-tmux-resurrect    restores window layout + each pane's directory  (free)
-tmux-continuum    auto-saves + auto-restores when tmux starts     (free)
-agent shim        makes a restored pane resume the EXACT session  (the only custom part)
-```
+1. **Fresh interactive run.** The shim launches `claude --session-id <new-uuid>`,
+   so the id resurrect saves for that pane is the id of that pane's conversation.
+   Four panes bake four different uuids.
+2. **Pre-restore.** A hook rewrites each saved `--session-id <uuid>` to
+   `--resume <uuid>`, but only for sessions whose file still exists.
+3. **Post-restore.** A hook reads resurrect's save file and types the rewritten
+   command into the matching restored pane (`session:window.pane`). Each pane
+   gets its own conversation back, in its own directory.
 
-## Why the shim exists
-
-tmux-resurrect brings a pane back to the right directory but restarts `claude`
-**fresh**, not `claude --resume <that session>`. You can't just replay the launch
-command either — verified behavior:
+The rewrite in step 2 is not optional. Replaying the saved command verbatim
+fails, which is the whole reason a plain resurrect setup cannot do this:
 
 ```
 claude --session-id <existing-uuid>   ->  Error: Session ID is already in use
 claude --resume     <existing-uuid>   ->  resumes correctly
 ```
 
-So agent-resume:
+Step 3 is not optional either. resurrect will not relaunch Claude on its own,
+because Claude renames its process to its version number (e.g. `2.1.210`) and
+resurrect's program matching is by name, so it never fires. resurrect leaves the
+pane at a shell in the right directory; agent-resume types the resume command in.
 
-1. On a **fresh interactive run**, launches `claude --session-id <new-uuid>`, so the
-   id is baked into the command tmux-resurrect saves.
-2. On **restore**, a pre-restore hook rewrites the saved `--session-id <uuid>` to
-   `--resume <uuid>` (only for sessions that still exist). The pane relaunches into
-   the exact conversation, in the exact directory.
+The shim is a strict pass-through on any doubt. Non-interactive runs
+(`-p/--print`), pipes, and explicit `--resume`/`--continue` go straight to the
+real binary untouched. It never changes what the CLI does in those cases.
 
-Everything non-interactive (`-p/--print`, pipes, explicit `--resume`/`--continue`)
-passes straight through. It never changes what the real CLI does in those cases.
+## Manual resume, any agent
+
+Inside a session you do not need tmux restore to get an exact resume. Bare
+`agent-resume` resumes the newest session recorded **for the current directory**,
+whichever agent started it, using that agent's exact-id resume command:
+
+```sh
+agent-resume            # newest session here (claude, codex, hermes, …)
+agent-resume claude     # newest claude session here
+agent-resume codex      # newest codex session here
+```
+
+For Claude this reads the id the shim assigned at launch. For Codex, which
+insists on choosing its own id, it reads Codex's local session metadata and picks
+the newest interactive session whose recorded `cwd` matches, excluding `exec`
+runs and sub-agent rollouts. If the recorded session file is gone it falls back
+to the agent's native resume-last; it will **not** silently jump to a different
+directory's session.
+
+Note the scope difference, since it matters with several panes open: this command
+is *directory*-exact (newest here), while tmux restore is *pane*-exact (this
+pane's own session). Pane-exactness needs tmux, because outside a multiplexer
+nothing about a pane's identity survives a reboot.
 
 ## Install
 
 Requirements: `tmux` and `git` (used once to fetch the tmux plugins). **tpm is
-not required** — `install` fetches tmux-resurrect and tmux-continuum itself.
+not required.** `install` fetches tmux-resurrect and tmux-continuum into
+`~/.config/agent-resume/tmux-plugins` and loads them directly; if you already run
+tpm, the two `run-shell` lines coexist with it.
 
 ```sh
 # via npm
@@ -82,78 +120,79 @@ tmux kill-server        # restart tmux so it loads the restore plugins
 agent-resume doctor     # verify every link is green
 ```
 
+Install touches three places, each in an idempotent marked block you can inspect
+or remove: `~/.config/agent-resume` (shims, adapters, hooks), one PATH line in
+your shell rc, and one block in `~/.tmux.conf`.
+
 Flags: `--agents claude,codex` (default), `--no-tmux`, `--no-shell`.
 
 ## Verify it works
 
+Use two panes, so you are testing the thing that actually breaks:
+
 ```sh
-# in a tmux pane:
-cd ~/some/project && claude          # start a conversation
-tmux kill-server                     # simulate a reboot
-tmux                                 # continuum auto-restores
-# -> pane returns to ~/some/project and resumes the same conversation
+# pane 1
+cd ~/some/project && claude     # say something identifiable
+# pane 2 (same directory)
+cd ~/some/project && claude     # say something different
+
+tmux kill-server                # simulate a reboot
+tmux                            # continuum auto-restores
+# -> both panes return to ~/some/project, each resuming its own conversation
 ```
 
 ## Commands
 
 | Command | Does |
 |---|---|
-| `agent-resume install` | install shims, PATH entry, and the tmux block |
+| `agent-resume` | resume the newest session recorded for this directory |
+| `agent-resume <agent>` | same, restricted to one agent (`claude`, `codex`, …) |
+| `agent-resume install` | install shims, the PATH entry, and the tmux block |
 | `agent-resume uninstall` | remove shims and the managed blocks |
-| `agent-resume doctor` | check tmux, plugins, shims, PATH, and the hook |
+| `agent-resume doctor` | check tmux, plugins, shims, PATH, and both hooks |
 | `agent-resume status` | list the newest claude session per project directory |
+
+## How much survives what
+
+| Event | Directory | Live agent process | Conversation | Per-pane binding |
+|---|---|---|---|---|
+| Detach / reattach, same machine | ✅ tmux | ✅ still running | ✅ never stopped | ✅ |
+| Reboot / `tmux kill-server` | ✅ resurrect | relaunched | ✅ `--resume`d into the same session | ✅ per-pane |
+| Plain terminal, no tmux | — | — | ✅ via `agent-resume` | ❌ directory-exact only |
 
 ## Add another agent (`hermes`, …)
 
 Drop one file in `~/.config/agent-resume/adapters/<agent>.conf` and re-run
-`agent-resume install --agents <agent>`. No code changes.
+`agent-resume install --agents <agent>`. No code changes: the shim identifies
+itself from its own filename and reads the matching adapter.
 
 ```sh
 AGENT_BIN="hermes"
 AGENT_SUPPORTS_NEWID=1          # 1 if it can set the session id at launch
 AGENT_NEWID_FLAG="--session-id"
 AGENT_RESUME_FLAG="--resume"
-AGENT_CONTINUE_FLAGS="-c --continue -r --resume"
-AGENT_PRINT_FLAGS="-p --print"
+AGENT_RESUME_LAST="--continue"  # fallback when nothing is recorded here
+AGENT_CONTINUE_FLAGS="-c --continue -r --resume"   # already-resuming -> pass through
+AGENT_PRINT_FLAGS="-p --print"                     # non-interactive -> pass through
 AGENT_SESSION_DIR="$HOME/.hermes/sessions"
 AGENT_SESSION_EXT="jsonl"
 AGENT_ID_REGEX="[0-9a-f-]{36}"
 ```
 
-Agents that can't set a session id at launch (`codex` today) still get directory
-restore from tmux. Codex also gets exact, per-directory manual resume because its
-local session metadata includes both the id and `cwd`; non-interactive and
-sub-agent rollouts are ignored. Exact automatic tmux relaunch remains
-best-effort until Codex gains a launch-time id flag.
-
-## How much survives what
-
-| Event | Directory | Live agent process | Conversation |
-|---|---|---|---|
-| Detach / reattach (same machine) | ✅ tmux | ✅ still running | ✅ (never stopped) |
-| Reboot / `tmux kill-server` | ✅ resurrect | relaunched | ✅ `--resume`d into the same session |
-| Plain terminal, no tmux | — | — | per-launch ids only |
-
-### Why the relaunch needs a post-restore hook
-
-tmux-resurrect restores each pane's directory + shell, but it will **not**
-relaunch Claude on its own: Claude renames its process to its version number
-(e.g. `2.1.210`), so resurrect's name-based program matching never fires for it.
-So agent-resume does the relaunch itself:
-
-1. **pre-restore hook** rewrites the saved `--session-id <uuid>` to
-   `--resume <uuid>` (for sessions that still exist).
-2. **post-restore hook** types `claude --resume <uuid>` into each restored agent
-   pane — the exact session, not a picker. resurrect keeps pane coordinates
-   stable across restore, so each pane gets its own session back.
+`AGENT_SUPPORTS_NEWID` is the line that decides how much you get. An agent that
+accepts a launch-time id gets full per-pane restore, because the id can be baked
+into the command resurrect saves. An agent that does not (`codex` today) still
+gets directory restore from tmux plus exact manual resume via `agent-resume`,
+since its metadata records `cwd`; automatic per-pane relaunch stays best-effort
+until it gains a launch-time id flag.
 
 ## Uninstall
 
 ```sh
 agent-resume uninstall
-rm -rf ~/.config/agent-resume     # also remove adapters/hooks
+rm -rf ~/.config/agent-resume     # also removes adapters and hooks
 ```
 
 ## License
 
-MIT. Tests: `sh test/test.sh` (no tmux or real agent needed).
+MIT. Tests: `sh test/test.sh` (no tmux and no real agent needed).

@@ -1,7 +1,7 @@
 {
   "name": "agent-resume",
   "version": "0.2.2",
-  "description": "Your terminal resumes the same agent session, in the same directory, after a reboot. Per-terminal directory + agent-session restore for claude, codex, and more, built on tmux-resurrect.",
+  "description": "Run several Claude Code or Codex conversations in one repo and every pane resumes its own session after a reboot. Agent CLIs scope sessions to the directory; agent-resume adds per-pane binding on top of tmux-resurrect.",
   "bin": {
     "agent-resume": "bin/agent-resume"
   },

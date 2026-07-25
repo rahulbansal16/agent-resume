@@ -1,13 +1,15 @@
 #!/bin/sh
-# agent-resume — per-terminal directory + agent-session restore.
+# agent-resume — per-pane agent session restore.
 #
-# Makes your terminal come back to the same directory AND the same claude/codex
-# conversation after a reboot, by combining tmux-resurrect/continuum (directory
-# + layout) with a tiny per-agent shim (exact session resume).
+# Agent CLIs scope sessions to the working directory, so several panes in one
+# repo all resolve to the same session list, and a reboot loses which pane held
+# which conversation. agent-resume binds a session to the pane that started it
+# (via the id baked into the launch command tmux-resurrect saves) so every pane
+# comes back to its own directory AND its own conversation.
 #
 # Usage:
-#   agent-resume                resume the last agent session in this directory
-#   agent-resume <agent>        resume that agent's last session (e.g. claude, codex)
+#   agent-resume                resume the newest session recorded for this directory
+#   agent-resume <agent>        same, restricted to one agent (e.g. claude, codex)
 #   agent-resume resume [agent] same as above
 #   agent-resume install   [--agents claude,codex] [--no-tmux] [--no-shell]
 #   agent-resume uninstall
@@ -381,11 +383,11 @@ case "${1:-}" in
   status)    shift; cmd_status "$@" ;;
   version|-v|--version) say "agent-resume $VERSION" ;;
   help|-h|--help)
-    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
     ;;
   *)
     # an agent name (has an adapter) means "resume that agent"; else show help
     if [ -f "$HOME_DIR/adapters/$1.conf" ]; then cmd_resume "$1"
-    else sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; fi
+    else sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; fi
     ;;
 esac

@@ -5,6 +5,14 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+- Docs: README and `--help` now lead with the problem the tool actually solves,
+  several panes in one repo each holding a different conversation, and drop the
+  incorrect claim that `claude --continue` resolves by *global* recency (it is
+  scoped to the current directory, which is precisely why per-pane binding is
+  needed). Documents that tmux restore is pane-exact while `agent-resume` is
+  directory-exact.
+- Fix: `agent-resume help` no longer prints the first lines of the script body.
+
 ## [0.2.2] - 2026-07-23
 
 - Fix: bare `agent-resume` and `agent-resume codex` now discover the newest
