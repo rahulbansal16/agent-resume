@@ -214,6 +214,79 @@ case "$out" in
   *) pass=$((pass+1)); echo "  ok   ignores exec, sub-agent, and other-directory sessions" ;;
 esac
 
+echo "install isolation:"
+# A tmux config the user has "spent two years tuning": install must not disturb
+# any of it, and must not inline its own settings into it.
+TCONF="$HOME/.tmux.conf"
+cat > "$TCONF" <<'EOF'
+set -g prefix C-a
+set -g mouse on
+bind h select-pane -L
+EOF
+MINE="$(cat "$TCONF")"
+
+out="$(sh "$ROOT/bin/agent-resume" install --no-shell --dry-run 2>&1)"
+case "$out" in
+  *"nothing written"*) pass=$((pass+1)); echo "  ok   dry-run announces it writes nothing" ;;
+  *) fail=$((fail+1)); echo "  FAIL dry-run banner missing: $out" ;;
+esac
+case "$out" in
+  *"source-file"*) pass=$((pass+1)); echo "  ok   dry-run prints the exact line it would add" ;;
+  *) fail=$((fail+1)); echo "  FAIL dry-run did not show the source-file line" ;;
+esac
+check "dry-run leaves ~/.tmux.conf byte-identical" "$MINE" "$(cat "$TCONF")"
+
+# Real install, with tmux plugin fetching skipped (no network in tests).
+sh "$ROOT/bin/agent-resume" install --no-shell >/dev/null 2>&1 || true
+
+check "user's tmux lines survive install" "$MINE" \
+  "$(awk '/^# >>> agent-resume >>>$/{exit} {print}' "$TCONF")"
+
+added="$(awk '/^# >>> agent-resume >>>$/{f=1;next} /^# <<< agent-resume <<<$/{f=0} f && $0 !~ /^#/ && NF' "$TCONF")"
+check "adds exactly one non-comment line to ~/.tmux.conf" "1" "$(printf '%s\n' "$added" | grep -c .)"
+case "$added" in
+  *"source-file"*"$AGENT_RESUME_HOME/tmux.conf"*) pass=$((pass+1)); echo "  ok   that line only sources our own file" ;;
+  *) fail=$((fail+1)); echo "  FAIL unexpected line: $added" ;;
+esac
+if grep -q "resurrect-hook-post-restore-all\|continuum-restore" "$TCONF"; then
+  fail=$((fail+1)); echo "  FAIL our settings were inlined into the user's config"
+else
+  pass=$((pass+1)); echo "  ok   no agent-resume settings inlined into the user's config"
+fi
+if grep -q "resurrect-hook-post-restore-all" "$AGENT_RESUME_HOME/tmux.conf" 2>/dev/null; then
+  pass=$((pass+1)); echo "  ok   settings live in our own tmux.conf"
+else
+  fail=$((fail+1)); echo "  FAIL our tmux.conf is missing the hooks"
+fi
+if grep -q "@@AGENT_RESUME_HOME@@" "$AGENT_RESUME_HOME/tmux.conf" 2>/dev/null; then
+  fail=$((fail+1)); echo "  FAIL template placeholder left unexpanded"
+else
+  pass=$((pass+1)); echo "  ok   paths expanded, no placeholder left"
+fi
+check "backs up the config before first touch" "$MINE" "$(cat "$TCONF.bak.agent-resume")"
+
+# Upgrading from the pre-0.3.0 layout: the old inline block must be replaced by
+# the one-liner, not duplicated alongside it.
+{ printf '%s\n' "$MINE"
+  printf '# >>> agent-resume >>>\nset -g @continuum-restore '"'"'on'"'"'\nset -g @resurrect-hook-post-restore-all '"'"'/old/path.sh'"'"'\n# <<< agent-resume <<<\n'
+} > "$TCONF"
+sh "$ROOT/bin/agent-resume" install --no-shell >/dev/null 2>&1 || true
+if grep -q "continuum-restore" "$TCONF"; then
+  fail=$((fail+1)); echo "  FAIL old inline block survived the upgrade"
+else
+  pass=$((pass+1)); echo "  ok   old inline block replaced by the source line"
+fi
+check "upgrade keeps one marker block" "1" "$(grep -c '^# >>> agent-resume >>>$' "$TCONF")"
+
+# Uninstall must return the file to exactly what the user had.
+sh "$ROOT/bin/agent-resume" uninstall >/dev/null 2>&1 || true
+check "uninstall restores the user's config exactly" "$MINE" "$(cat "$TCONF")"
+if [ -f "$AGENT_RESUME_HOME/tmux.conf" ]; then
+  fail=$((fail+1)); echo "  FAIL uninstall left our tmux.conf behind"
+else
+  pass=$((pass+1)); echo "  ok   uninstall removes our tmux.conf"
+fi
+
 echo ""
 echo "passed=$pass failed=$fail"
 [ "$fail" = "0" ]

@@ -5,6 +5,35 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-07-25
+
+Install no longer writes its settings into your tmux config. Prompted by
+feedback that the real concern for anyone living in tmux is not setup difficulty,
+it is what an installer does to a config they have spent years tuning.
+
+- **Isolated tmux config.** All agent-resume settings now live in
+  `~/.config/agent-resume/tmux.conf`. `~/.tmux.conf` gets exactly one line, a
+  guarded `source-file`, inside the existing removable markers. Previously the
+  full ~25-line block was inlined into the user's config.
+- The source line uses `if-shell` to test for the file first, so deleting
+  `~/.config/agent-resume` leaves tmux starting cleanly instead of erroring on a
+  missing file. Verified against tmux 3.6a.
+- **`install --dry-run`** (also `-n`) prints the exact lines it would add, the
+  files they go in, and whether each file is new, appended to, or has an existing
+  block replaced, then exits without writing. Both blocks are generated before
+  the branch, so dry-run output is byte-identical to what a real install writes.
+- **First-touch backups.** `~/.tmux.conf` and the shell rc are copied to
+  `<file>.bak.agent-resume` before the first modification. An existing backup is
+  never overwritten, so it stays the pre-install original.
+- `uninstall` now also deletes `~/.config/agent-resume/tmux.conf` and reports the
+  backups it left behind. Returning `~/.tmux.conf` to byte-identical is asserted
+  in the test suite.
+- Upgrading from an earlier version replaces the old inline block rather than
+  leaving both, and `doctor` flags a stale inline block if one is found.
+- Tests: 17 to 31, covering dry-run inertness, single-line footprint, no
+  inlined settings, placeholder expansion, backup fidelity, upgrade migration,
+  and uninstall restoration.
+
 ## [0.2.3] - 2026-07-25
 
 First release to carry the 0.2.2 Codex fix to npm: 0.2.2 was committed but never

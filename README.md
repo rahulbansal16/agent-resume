@@ -120,11 +120,59 @@ tmux kill-server        # restart tmux so it loads the restore plugins
 agent-resume doctor     # verify every link is green
 ```
 
-Install touches three places, each in an idempotent marked block you can inspect
-or remove: `~/.config/agent-resume` (shims, adapters, hooks), one PATH line in
-your shell rc, and one block in `~/.tmux.conf`.
+Flags: `--agents claude,codex` (default), `--no-tmux`, `--no-shell`, `--dry-run`.
 
-Flags: `--agents claude,codex` (default), `--no-tmux`, `--no-shell`.
+## What it writes to your machine
+
+If you have spent years tuning your tmux config, this is the section you want.
+**agent-resume keeps its own settings in its own file and adds exactly one line
+to yours.** Nothing of yours is edited, reordered, or reformatted.
+
+Run `agent-resume install --dry-run` to print the exact lines, in the exact
+files, and exit without writing anything:
+
+```
+Files created under its own directory (nothing of yours in here):
+  ~/.config/agent-resume/{shim.sh,tmux.conf,pre-restore-hook.sh,post-restore-hook.sh}
+  ~/.config/agent-resume/{shims,adapters,tmux-plugins}/
+
+Edits to files you own:
+  ~/.zshrc (appending; 84 existing lines untouched)
+    + # >>> agent-resume >>>
+    + export PATH="~/.config/agent-resume/shims:$PATH"
+    + # <<< agent-resume <<<
+  ~/.tmux.conf (appending; 212 existing lines untouched)
+    + # >>> agent-resume >>>
+    + # All of agent-resume's tmux settings live in the sourced file, so this
+    + # block is the only thing it adds to your config. Delete the block (or run
+    + # `agent-resume uninstall`) to detach it completely.
+    + if-shell '[ -f "~/.config/agent-resume/tmux.conf" ]' 'source-file "~/.config/agent-resume/tmux.conf"'
+    + # <<< agent-resume <<<
+```
+
+That is the whole footprint. Specifically:
+
+- **One `source-file` line in `~/.tmux.conf`**, wrapped in removable markers. All
+  the actual settings (resurrect options, the two restore hooks, continuum
+  interval, the plugin `run-shell` lines) live in `~/.config/agent-resume/tmux.conf`,
+  which you can read in full before installing: [`lib/tmux.conf`](lib/tmux.conf).
+- **No key bindings, no prefix change, no tmux option you would have an opinion
+  about.** Everything set is namespaced under `@resurrect-*` and `@continuum-*`.
+- **Both files are backed up** the first time agent-resume touches them, to
+  `<file>.bak.agent-resume`. It never overwrites an existing backup, so the copy
+  stays the pre-install original.
+- **The `if-shell` guard means deleting our directory cannot break your tmux.**
+  `rm -rf ~/.config/agent-resume` leaves the source line pointing at nothing, and
+  tmux still starts clean with no error (verified on tmux 3.6a).
+- **`agent-resume uninstall` returns `~/.tmux.conf` to byte-identical**, which is
+  asserted in the test suite rather than merely claimed.
+- **`--no-tmux` skips the tmux side entirely.** You then get manual
+  `agent-resume` resume and no restore layer, and you can wire the two hooks into
+  your own config however you prefer.
+
+If you installed a version before 0.3.0, that release inlined its settings in
+`~/.tmux.conf`. Re-running `agent-resume install` replaces the old block with the
+one-liner; it does not leave both behind.
 
 ## Verify it works
 
@@ -147,8 +195,9 @@ tmux                            # continuum auto-restores
 |---|---|
 | `agent-resume` | resume the newest session recorded for this directory |
 | `agent-resume <agent>` | same, restricted to one agent (`claude`, `codex`, …) |
-| `agent-resume install` | install shims, the PATH entry, and the tmux block |
-| `agent-resume uninstall` | remove shims and the managed blocks |
+| `agent-resume install` | install shims, the PATH entry, and the tmux source line |
+| `agent-resume install --dry-run` | print the exact lines it would add, and where, without writing |
+| `agent-resume uninstall` | remove shims and the managed blocks, restoring your configs |
 | `agent-resume doctor` | check tmux, plugins, shims, PATH, and both hooks |
 | `agent-resume status` | list the newest claude session per project directory |
 
@@ -192,6 +241,12 @@ until it gains a launch-time id flag.
 agent-resume uninstall
 rm -rf ~/.config/agent-resume     # also removes adapters and hooks
 ```
+
+`uninstall` strips the marked block from `~/.tmux.conf` and your shell rc,
+returning both to exactly what they were, and deletes our tmux config and shims.
+Your `<file>.bak.agent-resume` backups are left in place so you can diff. If you
+prefer to do it by hand, delete the block between `# >>> agent-resume >>>` and
+`# <<< agent-resume <<<` in each file.
 
 ## License
 
