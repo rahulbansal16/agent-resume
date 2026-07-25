@@ -5,6 +5,11 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-07-25
+
+First release to carry the 0.2.2 Codex fix to npm: 0.2.2 was committed but never
+tagged or published, so `npm` went straight from 0.2.1 to 0.2.3.
+
 - Docs: README and `--help` now lead with the problem the tool actually solves,
   several panes in one repo each holding a different conversation, and drop the
   incorrect claim that `claude --continue` resolves by *global* recency (it is
