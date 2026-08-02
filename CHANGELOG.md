@@ -5,6 +5,8 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-08-02
+
 ### Fixed
 - **`claude --worktree` sessions resumed the wrong conversation.** Claude runs a
   `--worktree <name>` session in `<repo>/.claude/worktrees/<name>`, not in the
