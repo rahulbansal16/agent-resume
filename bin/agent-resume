@@ -404,9 +404,12 @@ cmd_resume() {
   entry=""
   if [ -f "$ledger" ]; then
     # newest recorded session for THIS directory (per-dir affinity is the point;
-    # never silently jump to another directory's session).
+    # never silently jump to another directory's session). Worktree launches
+    # (`claude --worktree dfd`) are recorded under <cwd>/.claude/worktrees/<name>;
+    # they belong to this directory too, so they compete by recency here.
     entry="$(awk -F'\t' -v a="$want" -v c="$cwd" '
-      (a==""||$2==a) && $3==c && ($1+0)>=best { best=$1; line=$0 } END{print line}' "$ledger")"
+      (a==""||$2==a) && ($3==c || index($3, c "/.claude/worktrees/")==1) && ($1+0)>=best \
+        { best=$1; line=$0 } END{print line}' "$ledger")"
   fi
 
   # Codex cannot choose an id at launch, so it has no ledger entry. Discover
@@ -432,15 +435,30 @@ cmd_resume() {
 
   if [ -n "$entry" ]; then
     agent="$(printf '%s' "$entry" | cut -f2)"
+    entry_cwd="$(printf '%s' "$entry" | cut -f3)"
     sid="$(printf '%s' "$entry" | cut -f4)"
     [ -f "$HOME_DIR/adapters/$agent.conf" ] || die "no adapter for '$agent'"
     # shellcheck disable=SC1090
     . "$HOME_DIR/adapters/$agent.conf"
     real="$(real_on_path "$agent")" || die "'$agent' not found on PATH"
+    # A session recorded under one of this directory's worktrees must be
+    # resumed back INTO that worktree, so re-add the worktree flag. Resuming
+    # from inside the worktree itself needs no flag (cwd already matches).
+    wt_name=""; wt_flag="${AGENT_WORKTREE_FLAGS:-}"; wt_flag="${wt_flag%% *}"
+    if [ "$entry_cwd" != "$cwd" ] && [ -n "$wt_flag" ] && [ -n "${AGENT_WORKTREE_DIR:-}" ]; then
+      case "$entry_cwd" in
+        "$cwd/$AGENT_WORKTREE_DIR/"*) wt_name="${entry_cwd#"$cwd/$AGENT_WORKTREE_DIR/"}" ;;
+      esac
+    fi
     # if the session file is gone, fall through to the resume-last fallback
     session_name="${AGENT_SESSION_FILE_PREFIX:-}$sid.$AGENT_SESSION_EXT"
     if [ -z "$AGENT_SESSION_DIR" ] || [ ! -d "$AGENT_SESSION_DIR" ] || \
        find "$AGENT_SESSION_DIR" -name "$session_name" -print 2>/dev/null | grep -q .; then
+      if [ -n "$wt_name" ]; then
+        say "${c_dim}resuming $agent ${sid%%-*}… in worktree $wt_name${c_off}"
+        # shellcheck disable=SC2086
+        exec "$real" $AGENT_RESUME_FLAG "$sid" "$wt_flag" "$wt_name"
+      fi
       say "${c_dim}resuming $agent ${sid%%-*}… in $cwd${c_off}"
       # shellcheck disable=SC2086
       exec "$real" $AGENT_RESUME_FLAG "$sid"

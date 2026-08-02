@@ -68,7 +68,28 @@ check "non-interactive fresh passes through" "REAL:" "$out"
 out="$(claude -p hi 2>&1)"
 check "print mode passes through" "REAL:-p hi" "$out"
 
-# 6. cmux shims before the real binary are skipped to avoid wrapper recursion
+# 6. worktree launch: ledger records the worktree path, not the launch dir.
+#    (AGENT_RESUME_FORCE_TTY exercises the fresh-run path with stdout captured;
+#    no git repo here, so the shim's repo-root lookup falls back to $PWD.)
+LED="$AGENT_RESUME_HOME/sessions.tsv"
+WTPROJ="$HOME/wtproj"; mkdir -p "$WTPROJ"
+out="$(cd "$WTPROJ" && AGENT_RESUME_FORCE_TTY=1 claude --worktree dfd 2>&1)"
+case "$out" in
+  REAL:--session-id*--worktree\ dfd) pass=$((pass+1)); echo "  ok   worktree launch still bakes a session id" ;;
+  *) fail=$((fail+1)); echo "  FAIL worktree launch: $out" ;;
+esac
+WT_SID="$(printf '%s' "$out" | grep -oE '[0-9a-f-]{36}' | head -1)"
+check "worktree launch recorded under the worktree dir" \
+  "$WTPROJ/.claude/worktrees/dfd" "$(tail -1 "$LED" | cut -f3)"
+check "worktree ledger entry has the baked id" "$WT_SID" "$(tail -1 "$LED" | cut -f4)"
+
+# 7. bare --worktree (agent-generated name): dir unknowable -> no ledger entry
+n_before="$(grep -c . "$LED")"
+out="$(cd "$WTPROJ" && AGENT_RESUME_FORCE_TTY=1 claude --worktree 2>&1)"
+check "bare --worktree writes no ledger entry" "$n_before" "$(grep -c . "$LED")"
+: > "$LED"
+
+# 8. cmux shims before the real binary are skipped to avoid wrapper recursion
 mkdir -p "$WORK/cmux-cli-shims/ABCDEF"
 cat > "$WORK/cmux-cli-shims/ABCDEF/claude" <<'EOF'
 #!/bin/sh
@@ -167,6 +188,35 @@ if (cd "$HOME/nowhere" && sh "$ROOT/bin/agent-resume" >/dev/null 2>&1); then
 else
   pass=$((pass+1)); echo "  ok   bare resume errors when nothing recorded here"
 fi
+
+# 5. a worktree session launched from this dir competes by recency and is
+#    resumed back INTO its worktree via the worktree flag
+WT_EXIST="77777777-7777-7777-7777-777777777777"
+: > "$HOME/.claude/projects/proj/$WT_EXIST.jsonl"
+printf '300\tclaude\t%s/proj/.claude/worktrees/dfd\t%s\n' "$HOME" "$WT_EXIST" >> "$LED"
+out="$(cd "$HOME/proj" && sh "$ROOT/bin/agent-resume" 2>&1)"
+case "$out" in
+  *"REAL:--resume $WT_EXIST --worktree dfd"*) pass=$((pass+1)); echo "  ok   newest worktree session resumes with --worktree" ;;
+  *) fail=$((fail+1)); echo "  FAIL worktree resume from launch dir: $out" ;;
+esac
+
+# 6. from inside the worktree itself, plain resume (cwd already matches)
+mkdir -p "$HOME/proj/.claude/worktrees/dfd"
+out="$(cd "$HOME/proj/.claude/worktrees/dfd" && sh "$ROOT/bin/agent-resume" 2>&1)"
+case "$out" in
+  *"REAL:--resume $WT_EXIST --worktree"*) fail=$((fail+1)); echo "  FAIL resume inside worktree re-added --worktree: $out" ;;
+  *"REAL:--resume $WT_EXIST"*) pass=$((pass+1)); echo "  ok   resume inside the worktree needs no flag" ;;
+  *) fail=$((fail+1)); echo "  FAIL resume inside worktree: $out" ;;
+esac
+
+# 7. a sibling directory must not see this worktree's session
+out="$(cd "$HOME/proj2" && sh "$ROOT/bin/agent-resume" 2>&1)"
+case "$out" in
+  *"$WT_EXIST"*) fail=$((fail+1)); echo "  FAIL worktree session leaked into a sibling dir: $out" ;;
+  *) pass=$((pass+1)); echo "  ok   worktree session does not leak into sibling dirs" ;;
+esac
+# drop the worktree entry so later sections see the original ledger
+grep -v "$WT_EXIST" "$LED" > "$LED.t" && mv "$LED.t" "$LED"
 
 echo "codex discovery:"
 CODEX_DIR="$HOME/codex-project"

@@ -82,7 +82,11 @@ if sid="$(newid_value "$@")"; then
 fi
 
 # 2) User already asked to resume/continue, or it's non-interactive -> pass through.
-if has_any "$AGENT_CONTINUE_FLAGS" "$@" || has_any "$AGENT_PRINT_FLAGS" "$@" || [ ! -t 1 ]; then
+# AGENT_RESUME_FORCE_TTY=1 lets the test suite exercise the fresh-run path with
+# stdout captured.
+interactive=1
+[ -t 1 ] || [ "${AGENT_RESUME_FORCE_TTY:-}" = "1" ] || interactive=0
+if has_any "$AGENT_CONTINUE_FLAGS" "$@" || has_any "$AGENT_PRINT_FLAGS" "$@" || [ "$interactive" = "0" ]; then
   exec "$REAL" "$@"
 fi
 
@@ -94,10 +98,41 @@ if [ "${AGENT_SUPPORTS_NEWID:-0}" = "1" ] && [ -n "$AGENT_NEWID_FLAG" ]; then
     newid="$(cat /proc/sys/kernel/random/uuid 2>/dev/null)"
   fi
   if [ -n "$newid" ]; then
+    # The session normally lives in $PWD, but a worktree launch (e.g.
+    # `claude --worktree dfd`) runs in AGENT_WORKTREE_DIR/<name> under the repo
+    # root instead. Record THAT path, or a later plain launch from this
+    # directory would shadow the worktree session (and vice versa). A bare
+    # worktree flag gets an agent-generated name we cannot know, so skip the
+    # ledger; the baked id still lets resurrect replay the exact command.
+    ledger_cwd="$PWD"; skip_ledger=0
+    if [ -n "${AGENT_WORKTREE_FLAGS:-}" ] && [ -n "${AGENT_WORKTREE_DIR:-}" ]; then
+      _wt=""; _wt_prev=""; _wt_flagged=0
+      for _x in "$@"; do
+        # shellcheck disable=SC2086  # flag list is intentionally word-split
+        if [ -n "$_wt_prev" ] && contains "$_wt_prev" $AGENT_WORKTREE_FLAGS; then
+          case "$_x" in -*) ;; *) _wt="$_x" ;; esac
+        fi
+        # shellcheck disable=SC2086
+        if contains "$_x" $AGENT_WORKTREE_FLAGS; then _wt_flagged=1; fi
+        for _f in $AGENT_WORKTREE_FLAGS; do
+          case "$_x" in "$_f"=*) _wt="${_x#"$_f"=}"; _wt_flagged=1 ;; esac
+        done
+        _wt_prev="$_x"
+      done
+      if [ -n "$_wt" ]; then
+        _top="$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)"
+        [ -n "$_top" ] || _top="$PWD"
+        ledger_cwd="$_top/$AGENT_WORKTREE_DIR/$_wt"
+      elif [ "$_wt_flagged" = "1" ]; then
+        skip_ledger=1
+      fi
+    fi
     # record this launch so `agent-resume` can resume it later:
     # epoch <tab> agent <tab> cwd <tab> session-id
-    { printf '%s\t%s\t%s\t%s\n' "$(date +%s 2>/dev/null || echo 0)" "$self" "$PWD" "$newid" \
-        >> "$HOME_DIR/sessions.tsv"; } 2>/dev/null || true
+    if [ "$skip_ledger" = "0" ]; then
+      { printf '%s\t%s\t%s\t%s\n' "$(date +%s 2>/dev/null || echo 0)" "$self" "$ledger_cwd" "$newid" \
+          >> "$HOME_DIR/sessions.tsv"; } 2>/dev/null || true
+    fi
     exec "$REAL" "$AGENT_NEWID_FLAG" "$newid" "$@"
   fi
 fi

@@ -5,6 +5,23 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Fixed
+- **`claude --worktree` sessions resumed the wrong conversation.** Claude runs a
+  `--worktree <name>` session in `<repo>/.claude/worktrees/<name>`, not in the
+  launch directory, but the shim recorded the launch directory in the ledger. A
+  worktree session therefore competed with plain sessions under the wrong key:
+  a later plain `claude` in the repo shadowed it, and `agent-resume` inside the
+  worktree found nothing. The shim now records the worktree path (repo root via
+  `git rev-parse --show-toplevel`, both `--worktree <name>`/`-w <name>` and
+  `--worktree=<name>` forms). `agent-resume` in the repo directory still sees
+  its worktrees' sessions, ranks them by recency alongside plain ones, and
+  resumes them back into the worktree by re-adding `--worktree <name>`;
+  `agent-resume` inside a worktree resumes plainly. A bare `--worktree` (agent-
+  generated name) writes no ledger entry since the path is unknowable — the
+  baked `--session-id` still makes tmux-resurrect replay exact.
+- Adapters can now declare `AGENT_WORKTREE_FLAGS` and `AGENT_WORKTREE_DIR`;
+  only `claude.conf` sets them.
+
 ## [0.3.0] - 2026-07-25
 
 Install no longer writes its settings into your tmux config. Prompted by
