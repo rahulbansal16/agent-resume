@@ -1,6 +1,6 @@
 {
   "name": "agent-resume",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Run several Claude Code or Codex conversations in one repo and every pane resumes its own session after a reboot. Agent CLIs scope sessions to the directory; agent-resume adds per-pane binding on top of tmux-resurrect.",
   "bin": {
     "agent-resume": "bin/agent-resume"

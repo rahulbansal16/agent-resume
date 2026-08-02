@@ -73,26 +73,34 @@ real binary untouched. It never changes what the CLI does in those cases.
 ## Manual resume, any agent
 
 Inside a session you do not need tmux restore to get an exact resume. Bare
-`agent-resume` resumes the newest session recorded **for the current directory**,
-whichever agent started it, using that agent's exact-id resume command:
+`agent-resume` resumes **this pane's own session** — every recorded launch
+stores the pane's terminal identity (`TMUX_PANE`, `ITERM_SESSION_ID`, …, else
+the controlling tty), and resume prefers the newest entry recorded from the
+pane you are standing in. Only when this pane has no recorded session does it
+fall back to the newest session **for the current directory**:
 
 ```sh
-agent-resume            # newest session here (claude, codex, hermes, …)
-agent-resume claude     # newest claude session here
-agent-resume codex      # newest codex session here
+agent-resume            # this pane's session, else newest here (any agent)
+agent-resume claude     # same, restricted to claude
+agent-resume codex      # same, restricted to codex
 ```
 
-For Claude this reads the id the shim assigned at launch. For Codex, which
-insists on choosing its own id, it reads Codex's local session metadata and picks
-the newest interactive session whose recorded `cwd` matches, excluding `exec`
-runs and sub-agent rollouts. If the recorded session file is gone it falls back
-to the agent's native resume-last; it will **not** silently jump to a different
-directory's session.
+So four panes in one repo each get their own conversation back, not whichever
+was touched last.
 
-Note the scope difference, since it matters with several panes open: this command
-is *directory*-exact (newest here), while tmux restore is *pane*-exact (this
-pane's own session). Pane-exactness needs tmux, because outside a multiplexer
-nothing about a pane's identity survives a reboot.
+For Claude, sessions are recorded twice over: the PATH shim bakes and records
+an id at launch, and a `SessionStart` hook inside Claude Code records the
+session even when something bypasses the shim (cmux's claude wrapper, a shell
+alias, an absolute path). Resuming a session in a pane re-binds that pane to
+it. For Codex, which insists on choosing its own id, `agent-resume` reads
+Codex's local session metadata and picks the newest interactive session whose
+recorded `cwd` matches, excluding `exec` runs and sub-agent rollouts. If the
+recorded session file is gone it falls back to the agent's native resume-last;
+it will **not** silently jump to a different directory's session.
+
+Pane identity survives while the pane lives (and inside tmux, across detach).
+Across a reboot pane env vars are reassigned, which is exactly what the tmux
+restore layer is for: resurrect replays each pane's exact launch command.
 
 ## Install
 
@@ -120,7 +128,14 @@ tmux kill-server        # restart tmux so it loads the restore plugins
 agent-resume doctor     # verify every link is green
 ```
 
-Flags: `--agents claude,codex` (default), `--no-tmux`, `--no-shell`, `--dry-run`.
+Flags: `--agents claude,codex` (default), `--no-tmux`, `--no-shell`,
+`--no-hook`, `--dry-run`.
+
+`install` also wires one `hooks.SessionStart` entry into
+`~/.claude/settings.json` (via node, refusing to touch a file it cannot
+parse) pointing at `~/.config/agent-resume/record-session.sh`. This is what
+makes recording reliable when claude is launched through something other than
+the PATH shim. `--no-hook` skips it; `uninstall` removes it.
 
 ## What it writes to your machine
 
@@ -133,7 +148,7 @@ files, and exit without writing anything:
 
 ```
 Files created under its own directory (nothing of yours in here):
-  ~/.config/agent-resume/{shim.sh,tmux.conf,pre-restore-hook.sh,post-restore-hook.sh}
+  ~/.config/agent-resume/{shim.sh,tmux.conf,pre-restore-hook.sh,post-restore-hook.sh,record-session.sh}
   ~/.config/agent-resume/{shims,adapters,tmux-plugins}/
 
 Edits to files you own:
@@ -148,6 +163,7 @@ Edits to files you own:
     + # `agent-resume uninstall`) to detach it completely.
     + if-shell '[ -f "~/.config/agent-resume/tmux.conf" ]' 'source-file "~/.config/agent-resume/tmux.conf"'
     + # <<< agent-resume <<<
+  ~/.claude/settings.json (adds one hooks.SessionStart entry -> ~/.config/agent-resume/record-session.sh)
 ```
 
 That is the whole footprint. Specifically:

@@ -5,6 +5,39 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-08-02
+
+True per-pane binding. Previously "per-pane" restore relied on tmux-resurrect
+replaying each pane's saved launch command; the `agent-resume` command itself
+only knew directories, so two panes working in the same directory resolved to
+the same (newest) session — and a launch that bypassed the PATH shim (cmux's
+claude wrapper, a shell alias, an absolute path) was never recorded at all.
+
+### Added
+- **Terminal/pane identity in the ledger.** Every recorded launch now stores a
+  fifth column: the pane-scoped terminal id (`TMUX_PANE`, `ITERM_SESSION_ID`,
+  `KITTY_WINDOW_ID`, `WT_SESSION`, `TERM_SESSION_ID`, `STY`, else the
+  controlling tty). `agent-resume` prefers the newest entry recorded from the
+  *current pane* over the directory's newest, so several panes in one
+  directory each resume their own conversation. Unknown panes fall back to the
+  old directory-recency behavior; old 4-column ledgers keep working.
+- **Claude `SessionStart` recording hook.** `install` wires one
+  `hooks.SessionStart` entry into `~/.claude/settings.json` pointing at
+  `record-session.sh`. It runs inside claude itself, so sessions are recorded
+  (and panes re-bound on resume/clear) no matter how claude was launched —
+  including cmux's wrapper shim, aliases, and absolute paths, which all bypass
+  the PATH shim. Non-interactive runs (`-p`/`--print`/stream-json drivers) and
+  processes with no terminal identity (daemons, desktop app) are skipped so
+  they can't steal a pane's binding. Skip with `install --no-hook`; `uninstall`
+  removes the entry; `doctor` reports whether it is wired. Editing
+  `settings.json` uses node and refuses to touch a file it cannot parse.
+
+### Fixed
+- **cmux panes resumed the wrong session.** cmux prepends its own `claude`
+  shim ahead of agent-resume's, so launches inside cmux were invisible to the
+  ledger and `agent-resume` fell back to a stale directory entry. The
+  SessionStart hook records these launches; pane identity picks the right one.
+
 ## [0.3.1] - 2026-08-02
 
 ### Fixed

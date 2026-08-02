@@ -11,7 +11,7 @@
 #   agent-resume                resume the newest session recorded for this directory
 #   agent-resume <agent>        same, restricted to one agent (e.g. claude, codex)
 #   agent-resume resume [agent] same as above
-#   agent-resume install   [--agents claude,codex] [--no-tmux] [--no-shell]
+#   agent-resume install   [--agents claude,codex] [--no-tmux] [--no-shell] [--no-hook]
 #   agent-resume install --dry-run    print the exact lines it would add, write nothing
 #   agent-resume uninstall
 #   agent-resume doctor
@@ -118,13 +118,33 @@ detect_shell_rc() {
   esac
 }
 
-real_on_path() { # agent-name -> abs path of real binary (excludes our shim dir)
+real_on_path() { # agent-name -> abs path of real binary (excludes our shim dir
+                 # and known wrapper shims, same as lib/shim.sh resolve_real)
   _self="$1"; _OIFS=$IFS; IFS=:
   for _d in $PATH; do
-    case "$_d" in "$HOME_DIR/shims"|"") continue ;; esac
+    case "$_d" in
+      "$HOME_DIR/shims"|"") continue ;;
+      */cmux-cli-shims|*/cmux-cli-shims/*) continue ;;
+      */cmux.app/Contents/Resources/bin) continue ;;
+    esac
     if [ -x "$_d/$_self" ]; then IFS=$_OIFS; printf '%s\n' "$_d/$_self"; return 0; fi
   done
   IFS=$_OIFS; return 1
+}
+
+# Per-pane terminal identity: the first pane-scoped env var the terminal or
+# multiplexer provides, else the controlling tty. The shim and the claude
+# SessionStart hook record this with every session; resume matches on it so
+# several panes in ONE directory each get their own session back. Keep in
+# sync with the copies in lib/shim.sh and lib/record-session.sh.
+term_id() {
+  for _v in TMUX_PANE ITERM_SESSION_ID KITTY_WINDOW_ID WT_SESSION TERM_SESSION_ID STY; do
+    eval "_tval=\${$_v:-}"
+    if [ -n "$_tval" ]; then printf '%s\n' "$_tval"; return 0; fi
+  done
+  _tty="$(ps -o tty= -p $$ 2>/dev/null | tr -d ' ')"
+  case "$_tty" in ""|"?"|"??"|"-") : ;; *) printf '%s\n' "$_tty" ;; esac
+  return 0
 }
 
 file_mtime() { # file -> epoch seconds (macOS/BSD, then GNU)
@@ -180,6 +200,60 @@ discover_cwd_entry() { # agent, cwd -> epoch<TAB>agent<TAB>cwd<TAB>session-id
   printf '%s\t%s\t%s\t%s\n' "$_newest_time" "$_agent" "$_cwd" "$_sid"
 }
 
+# The PATH shim misses launches that bypass it (cmux's claude wrapper, an
+# alias, an absolute path), so wire a claude SessionStart hook that records
+# the session from INSIDE claude regardless of how it was launched. Uses node
+# (present on any npm install) to edit settings.json safely; refuses to touch
+# a file it cannot parse.
+claude_settings() { printf '%s\n' "${AGENT_RESUME_CLAUDE_SETTINGS:-$HOME/.claude/settings.json}"; }
+
+wire_session_hook() {
+  _settings="$(claude_settings)"
+  _hookcmd="$HOME_DIR/record-session.sh"
+  if ! command -v node >/dev/null 2>&1; then
+    warn "node not found — SessionStart hook not wired; launches that bypass the shim won't be recorded"
+    return 0
+  fi
+  mkdir -p "$(dirname "$_settings")"
+  if node -e '
+    const fs = require("fs");
+    const p = process.argv[1], cmd = process.argv[2];
+    let s = {};
+    if (fs.existsSync(p)) { try { s = JSON.parse(fs.readFileSync(p, "utf8")); } catch (e) { process.exit(3); } }
+    s.hooks = s.hooks || {};
+    let a = Array.isArray(s.hooks.SessionStart) ? s.hooks.SessionStart : [];
+    a = a.filter(e => !JSON.stringify(e).includes("agent-resume"));
+    a.push({ hooks: [{ type: "command", command: cmd }] });
+    s.hooks.SessionStart = a;
+    fs.writeFileSync(p, JSON.stringify(s, null, 2) + "\n");
+  ' "$_settings" "$_hookcmd" 2>/dev/null; then
+    ok "claude SessionStart hook -> $_settings ${c_dim}(records sessions even when a wrapper bypasses the shim)${c_off}"
+  else
+    warn "could not update $_settings (unparsable JSON?) — wire the hook manually: hooks.SessionStart -> $_hookcmd"
+  fi
+}
+
+unwire_session_hook() {
+  _settings="$(claude_settings)"
+  [ -f "$_settings" ] || return 0
+  grep -qF "record-session.sh" "$_settings" 2>/dev/null || return 0
+  if ! command -v node >/dev/null 2>&1; then
+    warn "node not found — remove the agent-resume SessionStart hook from $_settings manually"
+    return 0
+  fi
+  node -e '
+    const fs = require("fs");
+    const p = process.argv[1];
+    let s; try { s = JSON.parse(fs.readFileSync(p, "utf8")); } catch (e) { process.exit(0); }
+    if (!s.hooks || !Array.isArray(s.hooks.SessionStart)) process.exit(0);
+    s.hooks.SessionStart = s.hooks.SessionStart.filter(e => !JSON.stringify(e).includes("agent-resume"));
+    if (!s.hooks.SessionStart.length) delete s.hooks.SessionStart;
+    if (!Object.keys(s.hooks).length) delete s.hooks;
+    fs.writeFileSync(p, JSON.stringify(s, null, 2) + "\n");
+  ' "$_settings" 2>/dev/null || true
+  ok "SessionStart hook removed from $_settings"
+}
+
 # Fetch tmux-resurrect + tmux-continuum into our own dir so the restore layer
 # works without requiring tpm. Idempotent: pulls if already cloned.
 fetch_tmux_plugins() {
@@ -203,17 +277,19 @@ fetch_tmux_plugins() {
 }
 
 cmd_install() {
-  agents="claude,codex"; do_tmux=1; do_shell=1; dry=0
+  agents="claude,codex"; do_tmux=1; do_shell=1; do_hook=1; dry=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --agents) agents="$2"; shift 2 ;;
       --agents=*) agents="${1#*=}"; shift ;;
       --no-tmux) do_tmux=0; shift ;;
       --no-shell) do_shell=0; shift ;;
+      --no-hook) do_hook=0; shift ;;
       --dry-run|-n) dry=1; shift ;;
       *) die "unknown install flag: $1" ;;
     esac
   done
+  case ",$agents," in *,claude,*) : ;; *) do_hook=0 ;; esac
 
   # Both blocks are generated up front so --dry-run shows byte-identical content
   # to what a real install writes.
@@ -239,13 +315,17 @@ cmd_install() {
     say "${c_bold}agent-resume $VERSION — dry run, nothing written${c_off}"
     say ""
     say "Files created under its own directory (nothing of yours in here):"
-    say "  ${c_dim}$HOME_DIR/{shim.sh,tmux.conf,pre-restore-hook.sh,post-restore-hook.sh}${c_off}"
+    say "  ${c_dim}$HOME_DIR/{shim.sh,tmux.conf,pre-restore-hook.sh,post-restore-hook.sh,record-session.sh}${c_off}"
     say "  ${c_dim}$HOME_DIR/{shims,adapters,tmux-plugins}/${c_off}"
     say ""
     say "Edits to files you own:"
     [ "$do_shell" = "1" ] && show_block "$rc" "$_shell_block"
     [ "$do_tmux" = "1" ] && show_block "$HOME/.tmux.conf" "$_tmux_block"
-    [ "$do_shell" = "0" ] && [ "$do_tmux" = "0" ] && say "  ${c_dim}none (--no-shell --no-tmux)${c_off}"
+    if [ "$do_hook" = "1" ]; then
+      printf '  %s%s%s %s(adds one hooks.SessionStart entry -> %s/record-session.sh)%s\n' \
+        "$c_bold" "$(claude_settings)" "$c_off" "$c_dim" "$HOME_DIR" "$c_off"
+    fi
+    [ "$do_shell" = "0" ] && [ "$do_tmux" = "0" ] && [ "$do_hook" = "0" ] && say "  ${c_dim}none (--no-shell --no-tmux --no-hook)${c_off}"
     say ""
     say "Run without --dry-run to apply."
     rm -f "$_tmux_block" "$_shell_block"
@@ -257,7 +337,9 @@ cmd_install() {
   cp "$SRC/lib/shim.sh" "$HOME_DIR/shim.sh"
   cp "$SRC/lib/pre-restore-hook.sh" "$HOME_DIR/pre-restore-hook.sh"
   cp "$SRC/lib/post-restore-hook.sh" "$HOME_DIR/post-restore-hook.sh"
-  chmod +x "$HOME_DIR/pre-restore-hook.sh" "$HOME_DIR/post-restore-hook.sh"
+  cp "$SRC/lib/record-session.sh" "$HOME_DIR/record-session.sh"
+  chmod +x "$HOME_DIR/pre-restore-hook.sh" "$HOME_DIR/post-restore-hook.sh" \
+           "$HOME_DIR/record-session.sh"
   for a in "$SRC"/adapters/*.conf; do cp "$a" "$HOME_DIR/adapters/"; done
   ok "core files -> $HOME_DIR"
 
@@ -285,6 +367,8 @@ cmd_install() {
     ok "1 line -> $rc ${c_dim}(inside agent-resume markers)${c_off}"
     [ -n "$_b" ] && ok "backup: $_b"
   fi
+
+  [ "$do_hook" = "1" ] && wire_session_hook
 
   if [ "$do_tmux" = "1" ]; then
     fetch_tmux_plugins
@@ -315,6 +399,7 @@ cmd_uninstall() {
   _rc="$(detect_shell_rc)"
   remove_block "$_rc";             ok "PATH line removed from $_rc"
   remove_block "$HOME/.tmux.conf"; ok "source-file line removed from $HOME/.tmux.conf"
+  unwire_session_hook
   rm -f "$HOME_DIR/tmux.conf";     ok "our tmux config removed"
   rm -rf "$HOME_DIR/shims";        ok "shims removed"
   for f in "$_rc" "$HOME/.tmux.conf"; do
@@ -364,6 +449,11 @@ cmd_doctor() {
   for h in pre-restore-hook post-restore-hook; do
     if [ -x "$HOME_DIR/$h.sh" ]; then ok "$h present"; else bad "$h missing"; rc=1; fi
   done
+  if grep -qF "record-session.sh" "$(claude_settings)" 2>/dev/null; then
+    ok "claude SessionStart hook wired ${c_dim}(sessions recorded even when a wrapper bypasses the shim)${c_off}"
+  else
+    warn "claude SessionStart hook not wired — cmux/alias launches won't be recorded (re-run 'agent-resume install')"
+  fi
   if [ -f "$HOME_DIR/tmux.conf" ] && grep -q "resurrect-hook-post-restore-all" "$HOME_DIR/tmux.conf" 2>/dev/null; then
     ok "restore hooks wired in $HOME_DIR/tmux.conf"
   else
@@ -401,36 +491,52 @@ cmd_status() {
 # name, resume that agent's last session. Bare `agent-resume` runs this.
 cmd_resume() {
   want="${1:-}"; ledger="$HOME_DIR/sessions.tsv"; cwd="$PWD"
-  entry=""
+  entry=""; bound=0
+  tid="$(term_id)"
   if [ -f "$ledger" ]; then
-    # newest recorded session for THIS directory (per-dir affinity is the point;
+    # Pane binding first: the newest entry recorded from THIS terminal pane in
+    # THIS directory. Recency alone cannot tell two live panes in one
+    # directory apart — the pane that started (or last resumed) a session owns
+    # it, even if another pane's session is newer.
+    if [ -n "$tid" ]; then
+      entry="$(awk -F'\t' -v a="$want" -v c="$cwd" -v t="$tid" '
+        (a==""||$2==a) && $5==t && ($3==c || index($3, c "/.claude/worktrees/")==1) && ($1+0)>=best \
+          { best=$1; line=$0 } END{print line}' "$ledger")"
+      [ -n "$entry" ] && bound=1
+    fi
+    # Fallback: newest recorded session for THIS directory (per-dir affinity;
     # never silently jump to another directory's session). Worktree launches
     # (`claude --worktree dfd`) are recorded under <cwd>/.claude/worktrees/<name>;
     # they belong to this directory too, so they compete by recency here.
-    entry="$(awk -F'\t' -v a="$want" -v c="$cwd" '
-      (a==""||$2==a) && ($3==c || index($3, c "/.claude/worktrees/")==1) && ($1+0)>=best \
-        { best=$1; line=$0 } END{print line}' "$ledger")"
+    if [ -z "$entry" ]; then
+      entry="$(awk -F'\t' -v a="$want" -v c="$cwd" '
+        (a==""||$2==a) && ($3==c || index($3, c "/.claude/worktrees/")==1) && ($1+0)>=best \
+          { best=$1; line=$0 } END{print line}' "$ledger")"
+    fi
   fi
 
   # Codex cannot choose an id at launch, so it has no ledger entry. Discover
   # its session from local metadata and let it compete by recency with any
-  # ledger-backed agent session in this directory.
-  discovered=""
-  if [ -n "$want" ]; then
-    discovered="$(discover_cwd_entry "$want" "$cwd" 2>/dev/null || true)"
-  else
-    for adapter in "$HOME_DIR"/adapters/*.conf; do
-      [ -f "$adapter" ] || continue
-      candidate="$(discover_cwd_entry "$(basename "$adapter" .conf)" "$cwd" 2>/dev/null || true)"
-      [ -n "$candidate" ] || continue
-      if [ -z "$discovered" ] || [ "$(printf '%s' "$candidate" | cut -f1)" -ge "$(printf '%s' "$discovered" | cut -f1)" ]; then
-        discovered="$candidate"
-      fi
-    done
-  fi
-  if [ -n "$discovered" ] && \
-     { [ -z "$entry" ] || [ "$(printf '%s' "$discovered" | cut -f1)" -ge "$(printf '%s' "$entry" | cut -f1)" ]; }; then
-    entry="$discovered"
+  # ledger-backed agent session in this directory. A pane-bound entry always
+  # wins: discovery has no pane identity, only recency.
+  if [ "$bound" = "0" ]; then
+    discovered=""
+    if [ -n "$want" ]; then
+      discovered="$(discover_cwd_entry "$want" "$cwd" 2>/dev/null || true)"
+    else
+      for adapter in "$HOME_DIR"/adapters/*.conf; do
+        [ -f "$adapter" ] || continue
+        candidate="$(discover_cwd_entry "$(basename "$adapter" .conf)" "$cwd" 2>/dev/null || true)"
+        [ -n "$candidate" ] || continue
+        if [ -z "$discovered" ] || [ "$(printf '%s' "$candidate" | cut -f1)" -ge "$(printf '%s' "$discovered" | cut -f1)" ]; then
+          discovered="$candidate"
+        fi
+      done
+    fi
+    if [ -n "$discovered" ] && \
+       { [ -z "$entry" ] || [ "$(printf '%s' "$discovered" | cut -f1)" -ge "$(printf '%s' "$entry" | cut -f1)" ]; }; then
+      entry="$discovered"
+    fi
   fi
 
   if [ -n "$entry" ]; then
@@ -454,12 +560,13 @@ cmd_resume() {
     session_name="${AGENT_SESSION_FILE_PREFIX:-}$sid.$AGENT_SESSION_EXT"
     if [ -z "$AGENT_SESSION_DIR" ] || [ ! -d "$AGENT_SESSION_DIR" ] || \
        find "$AGENT_SESSION_DIR" -name "$session_name" -print 2>/dev/null | grep -q .; then
+      bound_note=""; [ "$bound" = "1" ] && bound_note=" (this pane's session)"
       if [ -n "$wt_name" ]; then
-        say "${c_dim}resuming $agent ${sid%%-*}… in worktree $wt_name${c_off}"
+        say "${c_dim}resuming $agent ${sid%%-*}… in worktree $wt_name$bound_note${c_off}"
         # shellcheck disable=SC2086
         exec "$real" $AGENT_RESUME_FLAG "$sid" "$wt_flag" "$wt_name"
       fi
-      say "${c_dim}resuming $agent ${sid%%-*}… in $cwd${c_off}"
+      say "${c_dim}resuming $agent ${sid%%-*}… in $cwd$bound_note${c_off}"
       # shellcheck disable=SC2086
       exec "$real" $AGENT_RESUME_FLAG "$sid"
     fi
