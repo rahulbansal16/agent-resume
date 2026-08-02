@@ -8,6 +8,8 @@ trap 'rm -rf "$WORK"' EXIT
 
 export HOME="$WORK/home"
 export AGENT_RESUME_HOME="$WORK/home/.config/agent-resume"
+# pane identity must come only from what each test sets explicitly
+unset TMUX_PANE ITERM_SESSION_ID KITTY_WINDOW_ID WT_SESSION TERM_SESSION_ID STY 2>/dev/null || true
 mkdir -p "$AGENT_RESUME_HOME/shims" "$AGENT_RESUME_HOME/adapters" \
          "$HOME/.claude/projects/proj" "$HOME/.codex/sessions/2026/07/23" \
          "$WORK/realbin"
@@ -35,7 +37,9 @@ echo "REAL_CODEX:$*"
 EOF
 chmod +x "$WORK/realbin/codex"
 
-export PATH="$AGENT_RESUME_HOME/shims:$WORK/realbin:/usr/bin:/bin"
+# keep node reachable (hook wiring uses it) while stripping the rest of PATH
+NODE_DIR="$(dirname "$(command -v node 2>/dev/null || echo /nonexistent/node)")"
+export PATH="$AGENT_RESUME_HOME/shims:$WORK/realbin:/usr/bin:/bin${NODE_DIR:+:$NODE_DIR}"
 
 pass=0; fail=0
 check() { # name, expected, actual
@@ -264,6 +268,56 @@ case "$out" in
   *) pass=$((pass+1)); echo "  ok   ignores exec, sub-agent, and other-directory sessions" ;;
 esac
 
+echo "pane binding:"
+PANE_A="88888888-8888-8888-8888-888888888888"
+: > "$HOME/.claude/projects/proj/$PANE_A.jsonl"
+{
+  printf '100\tclaude\t%s/proj\t%s\t%%1\n' "$HOME" "$PANE_A"
+  printf '200\tclaude\t%s/proj\t%s\t%%2\n' "$HOME" "$EXIST"
+} > "$LED"
+
+# 1. the pane that started the OLDER session still gets ITS OWN session back
+out="$(cd "$HOME/proj" && TMUX_PANE=%1 sh "$ROOT/bin/agent-resume" 2>&1)"
+case "$out" in
+  *"REAL:--resume $PANE_A"*) pass=$((pass+1)); echo "  ok   pane gets its own session, not the dir's newest" ;;
+  *) fail=$((fail+1)); echo "  FAIL pane binding ignored: $out" ;;
+esac
+
+# 2. the other pane gets the session it started
+out="$(cd "$HOME/proj" && TMUX_PANE=%2 sh "$ROOT/bin/agent-resume" 2>&1)"
+case "$out" in
+  *"REAL:--resume $EXIST"*) pass=$((pass+1)); echo "  ok   sibling pane gets its own session" ;;
+  *) fail=$((fail+1)); echo "  FAIL sibling pane: $out" ;;
+esac
+
+# 3. an unknown pane falls back to the directory's newest recorded session
+out="$(cd "$HOME/proj" && TMUX_PANE=%9 sh "$ROOT/bin/agent-resume" 2>&1)"
+case "$out" in
+  *"REAL:--resume $EXIST"*) pass=$((pass+1)); echo "  ok   unknown pane falls back to dir recency" ;;
+  *) fail=$((fail+1)); echo "  FAIL unknown pane fallback: $out" ;;
+esac
+
+echo "session-record hook:"
+: > "$LED"
+HOOK_SID="99999999-9999-9999-9999-999999999999"
+printf '{"session_id":"%s","transcript_path":"/x","cwd":"%s/proj","hook_event_name":"SessionStart","source":"startup"}' "$HOOK_SID" "$HOME" \
+  | TMUX_PANE=%7 sh "$ROOT/lib/record-session.sh"
+check "hook records session bound to the pane" \
+  "claude|$HOME/proj|$HOOK_SID|%7" "$(tail -1 "$LED" | cut -f2-5 | tr '\t' '|')"
+
+printf '{"session_id":"%s","transcript_path":"/x","cwd":"%s/proj","hook_event_name":"SessionStart","source":"compact"}' "$HOOK_SID" "$HOME" \
+  | TMUX_PANE=%7 sh "$ROOT/lib/record-session.sh"
+check "hook dedupes a re-fire for the same pane+session" "1" "$(grep -c . "$LED")"
+
+# a hook-recorded session (shim was bypassed) is resumed by its pane
+: > "$HOME/.claude/projects/proj/$HOOK_SID.jsonl"
+out="$(cd "$HOME/proj" && TMUX_PANE=%7 sh "$ROOT/bin/agent-resume" 2>&1)"
+case "$out" in
+  *"REAL:--resume $HOOK_SID"*) pass=$((pass+1)); echo "  ok   shim-bypassed launch still resumes via hook record" ;;
+  *) fail=$((fail+1)); echo "  FAIL hook-recorded resume: $out" ;;
+esac
+: > "$LED"
+
 echo "install isolation:"
 # A tmux config the user has "spent two years tuning": install must not disturb
 # any of it, and must not inline its own settings into it.
@@ -315,6 +369,18 @@ else
 fi
 check "backs up the config before first touch" "$MINE" "$(cat "$TCONF.bak.agent-resume")"
 
+if command -v node >/dev/null 2>&1; then
+  SETTINGS="$HOME/.claude/settings.json"
+  if grep -qF "record-session.sh" "$SETTINGS" 2>/dev/null; then
+    pass=$((pass+1)); echo "  ok   install wires the claude SessionStart hook"
+  else
+    fail=$((fail+1)); echo "  FAIL SessionStart hook not wired"
+  fi
+  sh "$ROOT/bin/agent-resume" install --no-shell >/dev/null 2>&1 || true
+  check "re-install keeps exactly one hook entry" "1" \
+    "$(grep -c "record-session.sh" "$SETTINGS" 2>/dev/null)"
+fi
+
 # Upgrading from the pre-0.3.0 layout: the old inline block must be replaced by
 # the one-liner, not duplicated alongside it.
 { printf '%s\n' "$MINE"
@@ -335,6 +401,13 @@ if [ -f "$AGENT_RESUME_HOME/tmux.conf" ]; then
   fail=$((fail+1)); echo "  FAIL uninstall left our tmux.conf behind"
 else
   pass=$((pass+1)); echo "  ok   uninstall removes our tmux.conf"
+fi
+if command -v node >/dev/null 2>&1; then
+  if grep -qF "record-session.sh" "$HOME/.claude/settings.json" 2>/dev/null; then
+    fail=$((fail+1)); echo "  FAIL uninstall left the SessionStart hook wired"
+  else
+    pass=$((pass+1)); echo "  ok   uninstall removes the SessionStart hook"
+  fi
 fi
 
 echo ""

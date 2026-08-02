@@ -29,5 +29,6 @@ jobs:
             bin/agent-resume \
             lib/shim.sh \
             lib/pre-restore-hook.sh \
+            lib/record-session.sh \
             install.sh \
             test/test.sh
