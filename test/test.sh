@@ -9,7 +9,7 @@ trap 'rm -rf "$WORK"' EXIT
 export HOME="$WORK/home"
 export AGENT_RESUME_HOME="$WORK/home/.config/agent-resume"
 # pane identity must come only from what each test sets explicitly
-unset TMUX_PANE ITERM_SESSION_ID KITTY_WINDOW_ID WT_SESSION TERM_SESSION_ID STY 2>/dev/null || true
+unset TMUX_PANE CMUX_SURFACE_ID ITERM_SESSION_ID KITTY_WINDOW_ID WT_SESSION TERM_SESSION_ID STY 2>/dev/null || true
 mkdir -p "$AGENT_RESUME_HOME/shims" "$AGENT_RESUME_HOME/adapters" \
          "$HOME/.claude/projects/proj" "$HOME/.codex/sessions/2026/07/23" \
          "$WORK/realbin"
@@ -315,6 +315,21 @@ out="$(cd "$HOME/proj" && TMUX_PANE=%7 sh "$ROOT/bin/agent-resume" 2>&1)"
 case "$out" in
   *"REAL:--resume $HOOK_SID"*) pass=$((pass+1)); echo "  ok   shim-bypassed launch still resumes via hook record" ;;
   *) fail=$((fail+1)); echo "  FAIL hook-recorded resume: $out" ;;
+esac
+: > "$LED"
+
+# cmux panes: CMUX_SURFACE_ID is the pane identity (no TMUX_PANE, no
+# TERM_SESSION_ID, and hooks run without a controlling tty)
+CMUX_SID="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+printf '{"session_id":"%s","transcript_path":"/x","cwd":"%s/proj","hook_event_name":"SessionStart","source":"startup"}' "$CMUX_SID" "$HOME" \
+  | CMUX_SURFACE_ID=surface-42 sh "$ROOT/lib/record-session.sh"
+check "hook binds via CMUX_SURFACE_ID in cmux panes" \
+  "$CMUX_SID|surface-42" "$(tail -1 "$LED" | cut -f4-5 | tr '\t' '|')"
+: > "$HOME/.claude/projects/proj/$CMUX_SID.jsonl"
+out="$(cd "$HOME/proj" && CMUX_SURFACE_ID=surface-42 sh "$ROOT/bin/agent-resume" 2>&1)"
+case "$out" in
+  *"REAL:--resume $CMUX_SID"*) pass=$((pass+1)); echo "  ok   cmux pane resumes its own session via surface id" ;;
+  *) fail=$((fail+1)); echo "  FAIL cmux surface resume: $out" ;;
 esac
 : > "$LED"
 

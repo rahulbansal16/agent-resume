@@ -33,12 +33,17 @@ fi
 # Per-pane terminal identity. Keep in sync with the copies in bin/agent-resume
 # and lib/shim.sh.
 term_id() {
-  for _v in TMUX_PANE ITERM_SESSION_ID KITTY_WINDOW_ID WT_SESSION TERM_SESSION_ID STY; do
+  for _v in TMUX_PANE CMUX_SURFACE_ID ITERM_SESSION_ID KITTY_WINDOW_ID WT_SESSION TERM_SESSION_ID STY; do
     eval "_tval=\${$_v:-}"
     if [ -n "$_tval" ]; then printf '%s\n' "$_tval"; return 0; fi
   done
-  _tty="$(ps -o tty= -p $$ 2>/dev/null | tr -d ' ')"
-  case "$_tty" in ""|"?"|"??"|"-") : ;; *) printf '%s\n' "$_tty" ;; esac
+  # Controlling tty, ours or an ancestor's: a hook process spawned by the
+  # agent has no controlling terminal of its own, but its parent (the agent,
+  # sitting in the pane) does — and it is the same pty the pane shell has.
+  for _tpid in $$ "${PPID:-0}"; do
+    _tty="$(ps -o tty= -p "$_tpid" 2>/dev/null | tr -d ' ')"
+    case "$_tty" in ""|"?"|"??"|"-") : ;; *) printf '%s\n' "$_tty"; return 0 ;; esac
+  done
   return 0
 }
 tid="$(term_id)"

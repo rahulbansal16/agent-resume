@@ -5,6 +5,19 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-08-02
+
+### Fixed
+- **The SessionStart hook silently recorded nothing in cmux panes.** Claude
+  Code spawns hook processes without a controlling terminal, so the hook's
+  `ps -o tty=` tty fallback came up empty; cmux panes set none of the
+  pane-scoped env vars `term_id()` checked, so the hook hit its
+  no-terminal-identity guard and exited without recording. Two fixes to
+  `term_id()` (all three copies): `CMUX_SURFACE_ID` — cmux's per-pane id,
+  inherited by the pane shell and by claude's hook children alike — joins the
+  env-var chain, and the tty fallback now also tries the parent process
+  (the agent itself holds the pane's pty even when its hook child does not).
+
 ## [0.4.0] - 2026-08-02
 
 True per-pane binding. Previously "per-pane" restore relied on tmux-resurrect
