@@ -83,6 +83,7 @@ fall back to the newest session **for the current directory**:
 agent-resume            # this pane's session, else newest here (any agent)
 agent-resume claude     # same, restricted to claude
 agent-resume codex      # same, restricted to codex
+agent-resume rovodev    # same, restricted to Rovo Dev (`acli rovodev run`)
 ```
 
 So four panes in one repo each get their own conversation back, not whichever
@@ -97,6 +98,16 @@ Codex's local session metadata and picks the newest interactive session whose
 recorded `cwd` matches, excluding `exec` runs and sub-agent rollouts. If the
 recorded session file is gone it falls back to the agent's native resume-last;
 it will **not** silently jump to a different directory's session.
+
+For **Rovo Dev** the id is also the agent's to choose, so the shim resolves the
+binding the other way round: it runs `acli rovodev run` in the foreground,
+snapshots `~/.rovodev/sessions` either side of the run, and binds whichever
+session that run actually opened or touched to this pane. Same per-pane
+affinity as claude, decided on exit instead of at launch, and it covers a
+`--restore` run too — the pane that resumes a session owns it. Rovo Dev records
+each session's workspace in its `metadata.json`, so a `--worktree` run is filed
+under the worktree it really ran in, and with no ledger at all `agent-resume`
+can still find this directory's session from the store alone.
 
 Pane identity survives while the pane lives (and inside tmux, across detach).
 Across a reboot pane env vars are reassigned, which is exactly what the tmux
@@ -128,8 +139,14 @@ tmux kill-server        # restart tmux so it loads the restore plugins
 agent-resume doctor     # verify every link is green
 ```
 
-Flags: `--agents claude,codex` (default), `--no-tmux`, `--no-shell`,
-`--no-hook`, `--dry-run`.
+Flags: `--agents claude,codex,rovodev` (default), `--no-tmux`, `--no-shell`,
+`--no-hook`, `--dry-run`. Only agents actually on your PATH get a shim.
+
+Rovo Dev is not a binary of its own — it is `acli rovodev run`, one subcommand
+of the Atlassian CLI — so its shim installs on PATH as `acli`. That shim checks
+the first two arguments and nothing else: `acli jira`, `acli confluence`,
+`acli admin`, `acli rovodev auth` and every other subcommand `exec` straight
+into the real binary before a single flag is inspected.
 
 `install` also wires one `hooks.SessionStart` entry into
 `~/.claude/settings.json` (via node, refusing to touch a file it cannot
@@ -210,7 +227,7 @@ tmux                            # continuum auto-restores
 | Command | Does |
 |---|---|
 | `agent-resume` | resume the newest session recorded for this directory |
-| `agent-resume <agent>` | same, restricted to one agent (`claude`, `codex`, …) |
+| `agent-resume <agent>` | same, restricted to one agent (`claude`, `codex`, `rovodev`, …) |
 | `agent-resume install` | install shims, the PATH entry, and the tmux source line |
 | `agent-resume install --dry-run` | print the exact lines it would add, and where, without writing |
 | `agent-resume uninstall` | remove shims and the managed blocks, restoring your configs |
@@ -224,6 +241,13 @@ tmux                            # continuum auto-restores
 | Detach / reattach, same machine | ✅ tmux | ✅ still running | ✅ never stopped | ✅ |
 | Reboot / `tmux kill-server` | ✅ resurrect | relaunched | ✅ `--resume`d into the same session | ✅ per-pane |
 | Plain terminal, no tmux | — | — | ✅ via `agent-resume` | ❌ directory-exact only |
+
+The reboot row is exact for agents that take a launch-time id (`claude`), because
+the id is inside the command resurrect saved. `codex` and `rovodev` choose their
+own ids, so nothing identifies their session inside the saved command: those
+panes come back to the right directory at a shell, and `agent-resume` in the
+pane resumes the exact conversation. It is deliberately not typed in for you —
+two panes in one directory would otherwise race for the same session.
 
 ## Add another agent (`hermes`, …)
 
@@ -246,10 +270,22 @@ AGENT_ID_REGEX="[0-9a-f-]{36}"
 
 `AGENT_SUPPORTS_NEWID` is the line that decides how much you get. An agent that
 accepts a launch-time id gets full per-pane restore, because the id can be baked
-into the command resurrect saves. An agent that does not (`codex` today) still
-gets directory restore from tmux plus exact manual resume via `agent-resume`,
-since its metadata records `cwd`; automatic per-pane relaunch stays best-effort
-until it gains a launch-time id flag.
+into the command resurrect saves. An agent that does not still gets directory
+restore from tmux plus exact manual resume via `agent-resume` — and if you tell
+the adapter how to read its session store, per-pane binding as well.
+
+Optional keys, for CLIs that do not fit the claude shape:
+
+| Key | Does |
+|---|---|
+| `AGENT_SUBCOMMAND` | the agent is a subcommand of a shared binary (`rovodev` is `acli rovodev run`); the shim owns only that subcommand and passes the rest of the binary through |
+| `AGENT_BIND_ON_EXIT` | cannot take an id at launch: run it in the foreground and bind the session it opened to this pane on exit |
+| `AGENT_DISCOVER_CWD` | find the session for a directory from the agent's own metadata, with no ledger entry |
+| `AGENT_SESSION_META_FILE` | sessions are a directory each, holding this metadata file; the directory name is the id |
+| `AGENT_SESSION_CWD_KEY` | JSON key holding the session's directory (`cwd` by default, `workspace` for rovodev) |
+| `AGENT_SESSION_META_FILTER` | substring the metadata must contain to count (codex uses it to skip `exec` runs) |
+| `AGENT_POSITIONAL_IS_PRINT` | a bare positional argument means a one-shot run, so it must not claim the pane |
+| `AGENT_VALUE_FLAGS` | flags whose value is a separate word, so it is not mistaken for that positional |
 
 ## Uninstall
 
