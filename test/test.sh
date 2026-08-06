@@ -16,11 +16,15 @@ mkdir -p "$AGENT_RESUME_HOME/shims" "$AGENT_RESUME_HOME/adapters" \
 
 cp "$ROOT/adapters/claude.conf" "$AGENT_RESUME_HOME/adapters/"
 cp "$ROOT/adapters/codex.conf" "$AGENT_RESUME_HOME/adapters/"
+cp "$ROOT/adapters/rovodev.conf" "$AGENT_RESUME_HOME/adapters/"
 cp "$ROOT/lib/shim.sh" "$AGENT_RESUME_HOME/shims/claude"
 cp "$ROOT/lib/shim.sh" "$AGENT_RESUME_HOME/shims/codex"
+# rovodev is a subcommand of acli, so its shim sits on PATH under the binary name
+cp "$ROOT/lib/shim.sh" "$AGENT_RESUME_HOME/shims/acli"
 cp "$ROOT/lib/pre-restore-hook.sh" "$AGENT_RESUME_HOME/pre-restore-hook.sh"
 cp "$ROOT/lib/post-restore-hook.sh" "$AGENT_RESUME_HOME/post-restore-hook.sh"
 chmod +x "$AGENT_RESUME_HOME/shims/claude" "$AGENT_RESUME_HOME/shims/codex" \
+         "$AGENT_RESUME_HOME/shims/acli" \
          "$AGENT_RESUME_HOME/pre-restore-hook.sh" "$AGENT_RESUME_HOME/post-restore-hook.sh"
 
 # fake real claude: echoes the args it was called with
@@ -36,6 +40,21 @@ cat > "$WORK/realbin/codex" <<'EOF'
 echo "REAL_CODEX:$*"
 EOF
 chmod +x "$WORK/realbin/codex"
+
+# fake real acli: echoes its args, and — for an interactive `rovodev run` —
+# writes a session directory the way Rovo Dev does, so the shim has something
+# real to bind to on exit. ROVODEV_FAKE_SID picks the id it "opens".
+cat > "$WORK/realbin/acli" <<'EOF'
+#!/bin/sh
+echo "REAL_ACLI:$*"
+[ "${1:-}" = "rovodev" ] && [ "${2:-}" = "run" ] || exit 0
+[ -n "${ROVODEV_FAKE_SID:-}" ] || exit 0
+d="$HOME/.rovodev/sessions/$ROVODEV_FAKE_SID"
+mkdir -p "$d"
+printf '{\n  "title": "fake",\n  "workspace": "%s"\n}\n' "${ROVODEV_FAKE_WS:-$PWD}" > "$d/metadata.json"
+printf '{"messages":[]}\n' > "$d/session_context.json"
+EOF
+chmod +x "$WORK/realbin/acli"
 
 # keep node reachable (hook wiring uses it) while stripping the rest of PATH
 NODE_DIR="$(dirname "$(command -v node 2>/dev/null || echo /nonexistent/node)")"
@@ -267,6 +286,98 @@ case "$out" in
     fail=$((fail+1)); echo "  FAIL codex discovery selected a non-interactive/other-cwd session: $out" ;;
   *) pass=$((pass+1)); echo "  ok   ignores exec, sub-agent, and other-directory sessions" ;;
 esac
+
+echo "rovodev (acli subcommand):"
+: > "$LED"
+ROVO_DIR="$HOME/rovo-project"
+ROVO_OTHER="$HOME/other-rovo-project"
+mkdir -p "$ROVO_DIR" "$ROVO_OTHER"
+ROVO_A="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+ROVO_B="cccccccc-cccc-cccc-cccc-cccccccccccc"
+ROVO_OTHER_ID="dddddddd-dddd-dddd-dddd-dddddddddddd"
+
+# 1. the shim owns ONE acli subcommand; everything else must be untouched
+out="$(acli jira workitem search --jql 'x = y' 2>&1)"
+check "other acli subcommands pass through untouched" \
+  "REAL_ACLI:jira workitem search --jql x = y" "$out"
+out="$(acli rovodev auth login 2>&1)"
+check "acli rovodev auth is not ours either" "REAL_ACLI:rovodev auth login" "$out"
+
+# 2. `acli rovodev run "<instruction>"` is a one-shot -> never claims the pane
+out="$(cd "$ROVO_DIR" && ROVODEV_FAKE_SID="$ROVO_A" TMUX_PANE=%3 \
+       AGENT_RESUME_FORCE_TTY=1 acli rovodev run "fix the build" 2>&1)"
+check "one-shot instruction passes through" "REAL_ACLI:rovodev run fix the build" "$out"
+check "one-shot instruction writes no ledger entry" "0" "$(grep -c . "$LED" 2>/dev/null || true)"
+rm -rf "$HOME/.rovodev/sessions"
+
+# 3. a fresh interactive run binds the session it opened to THIS pane, filed
+#    under the workspace the session itself records
+out="$(cd "$ROVO_DIR" && ROVODEV_FAKE_SID="$ROVO_A" TMUX_PANE=%3 \
+       AGENT_RESUME_FORCE_TTY=1 acli rovodev run 2>&1)"
+check "interactive run reaches the real binary" "REAL_ACLI:rovodev run" "$out"
+check "exit binds the opened session to this pane" \
+  "rovodev|$ROVO_DIR|$ROVO_A|%3" "$(tail -1 "$LED" | cut -f2-5 | tr '\t' '|')"
+
+# 4. resume rebuilds the full `acli rovodev run --restore <id>` invocation
+out="$(cd "$ROVO_DIR" && TMUX_PANE=%3 sh "$ROOT/bin/agent-resume" rovodev 2>&1)"
+case "$out" in
+  *"REAL_ACLI:rovodev run --restore $ROVO_A"*)
+    pass=$((pass+1)); echo "  ok   resume rebuilds the acli subcommand + --restore" ;;
+  *) fail=$((fail+1)); echo "  FAIL rovodev resume: $out" ;;
+esac
+
+# 5. a second pane in the SAME directory keeps its own session
+out="$(cd "$ROVO_DIR" && ROVODEV_FAKE_SID="$ROVO_B" TMUX_PANE=%4 \
+       AGENT_RESUME_FORCE_TTY=1 acli rovodev run 2>&1)"
+out="$(cd "$ROVO_DIR" && TMUX_PANE=%3 sh "$ROOT/bin/agent-resume" rovodev 2>&1)"
+case "$out" in
+  *"--restore $ROVO_A"*) pass=$((pass+1)); echo "  ok   pane keeps its own rovodev session" ;;
+  *) fail=$((fail+1)); echo "  FAIL rovodev pane binding: $out" ;;
+esac
+out="$(cd "$ROVO_DIR" && TMUX_PANE=%4 sh "$ROOT/bin/agent-resume" rovodev 2>&1)"
+case "$out" in
+  *"--restore $ROVO_B"*) pass=$((pass+1)); echo "  ok   sibling pane keeps its own rovodev session" ;;
+  *) fail=$((fail+1)); echo "  FAIL rovodev sibling pane: $out" ;;
+esac
+
+# 6. a worktree run is filed under the workspace Rovo Dev chose, not $PWD
+WT_ROVO="eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"
+ROVO_WT="$HOME/rovo-project-wt"; mkdir -p "$ROVO_WT"
+out="$(cd "$ROVO_DIR" && ROVODEV_FAKE_SID="$WT_ROVO" ROVODEV_FAKE_WS="$ROVO_WT" \
+       TMUX_PANE=%5 AGENT_RESUME_FORCE_TTY=1 acli rovodev run --worktree wt 2>&1)"
+check "worktree run is filed under the session's own workspace" \
+  "$ROVO_WT|$WT_ROVO" "$(tail -1 "$LED" | cut -f3,4 | tr '\t' '|')"
+
+# 7. with no ledger at all, the session store alone identifies this workspace's
+#    session — and never another workspace's
+: > "$LED"
+mkdir -p "$HOME/.rovodev/sessions/$ROVO_OTHER_ID"
+printf '{"title": "other", "workspace": "%s"}\n' "$ROVO_OTHER" \
+  > "$HOME/.rovodev/sessions/$ROVO_OTHER_ID/metadata.json"
+touch "$HOME/.rovodev/sessions/$ROVO_OTHER_ID/metadata.json"
+out="$(cd "$ROVO_DIR" && sh "$ROOT/bin/agent-resume" rovodev 2>&1)"
+case "$out" in
+  *"$ROVO_OTHER_ID"*) fail=$((fail+1)); echo "  FAIL discovery leaked another workspace: $out" ;;
+  *"--restore $ROVO_A"*|*"--restore $ROVO_B"*)
+    pass=$((pass+1)); echo "  ok   discovery finds this workspace's session with no ledger" ;;
+  *) fail=$((fail+1)); echo "  FAIL rovodev discovery: $out" ;;
+esac
+
+# 8. a moved session store (sessions.persistenceDir) is honoured
+MOVED="$HOME/rovo-store"
+mkdir -p "$MOVED/$ROVO_A" "$HOME/.rovodev"
+printf '{"workspace": "%s"}\n' "$ROVO_DIR" > "$MOVED/$ROVO_A/metadata.json"
+printf 'sessions:\n  persistenceDir: "%s"\n' "$MOVED" > "$HOME/.rovodev/config.yml"
+rm -rf "$HOME/.rovodev/sessions"
+: > "$LED"
+out="$(cd "$ROVO_DIR" && sh "$ROOT/bin/agent-resume" rovodev 2>&1)"
+case "$out" in
+  *"--restore $ROVO_A"*) pass=$((pass+1)); echo "  ok   honours sessions.persistenceDir" ;;
+  *) fail=$((fail+1)); echo "  FAIL persistenceDir override: $out" ;;
+esac
+rm -f "$HOME/.rovodev/config.yml"
+rm -rf "$MOVED"
+: > "$LED"
 
 echo "pane binding:"
 PANE_A="88888888-8888-8888-8888-888888888888"

@@ -9,9 +9,9 @@
 #
 # Usage:
 #   agent-resume                resume the newest session recorded for this directory
-#   agent-resume <agent>        same, restricted to one agent (e.g. claude, codex)
+#   agent-resume <agent>        same, restricted to one agent (claude, codex, rovodev)
 #   agent-resume resume [agent] same as above
-#   agent-resume install   [--agents claude,codex] [--no-tmux] [--no-shell] [--no-hook]
+#   agent-resume install   [--agents claude,codex,rovodev] [--no-tmux] [--no-shell] [--no-hook]
 #   agent-resume install --dry-run    print the exact lines it would add, write nothing
 #   agent-resume uninstall
 #   agent-resume doctor
@@ -118,7 +118,23 @@ detect_shell_rc() {
   esac
 }
 
-real_on_path() { # agent-name -> abs path of real binary (excludes our shim dir
+# Adapters are plain key=value sourced into this shell, and not every adapter
+# sets every key, so a value left over from the previously sourced one would
+# leak into the next (discovery walks them all). Clear the namespace first.
+load_adapter() { # path
+  unset AGENT_BIN AGENT_SUBCOMMAND AGENT_SUPPORTS_NEWID AGENT_NEWID_FLAG \
+        AGENT_RESUME_FLAG AGENT_RESUME_LAST AGENT_CONTINUE_FLAGS \
+        AGENT_PRINT_FLAGS AGENT_POSITIONAL_IS_PRINT AGENT_VALUE_FLAGS \
+        AGENT_BIND_ON_EXIT AGENT_SESSION_DIR AGENT_SESSION_EXT \
+        AGENT_SESSION_FILE_PREFIX AGENT_SESSION_META_FILE \
+        AGENT_SESSION_META_FILTER AGENT_SESSION_CWD_KEY AGENT_SESSION_ID_FROM \
+        AGENT_DISCOVER_CWD AGENT_ID_REGEX AGENT_WORKTREE_FLAGS \
+        AGENT_WORKTREE_DIR 2>/dev/null || true
+  # shellcheck disable=SC1090
+  . "$1"
+}
+
+real_on_path() { # binary-name -> abs path of real binary (excludes our shim dir
                  # and known wrapper shims, same as lib/shim.sh resolve_real)
   _self="$1"; _OIFS=$IFS; IFS=:
   for _d in $PATH; do
@@ -163,32 +179,71 @@ file_mtime() { # file -> epoch seconds (macOS/BSD, then GNU)
 # Some agents cannot accept a caller-chosen id on a fresh launch, so their shim
 # cannot write sessions.tsv. For adapters that opt in, discover the newest
 # resumable session whose own metadata names this cwd.
+
+# The blob an agent keeps its session metadata in: the first line of the
+# rollout for agents that put it there (codex), the whole of a separate
+# metadata file for agents that keep one (rovodev). Whitespace around the
+# colon in `"key": "value"` is normalised away so one needle matches both
+# compact and pretty-printed JSON.
+session_meta() { # file
+  if [ -n "${AGENT_SESSION_META_FILE:-}" ]; then
+    tr '\n' ' ' < "$1" | sed 's/"[[:space:]]*:[[:space:]]*"/":"/g'
+  else
+    sed -n '1p' "$1"
+  fi
+}
+
+# Newest mtime anywhere in a session's directory. metadata.json is written once
+# at creation, so it alone would rank a long-running session as stale.
+newest_mtime_in_dir() { # dir
+  _best="$(file_mtime "$1")"
+  for _e in "$1"/*; do
+    [ -e "$_e" ] || continue
+    _t="$(file_mtime "$_e")"
+    [ "$_t" -gt "$_best" ] && _best="$_t"
+  done
+  printf '%s\n' "$_best"
+}
+
 discover_cwd_entry() { # agent, cwd -> epoch<TAB>agent<TAB>cwd<TAB>session-id
   _agent="$1"; _cwd="$2"; _adapter="$HOME_DIR/adapters/$_agent.conf"
   [ -f "$_adapter" ] || return 1
-  # shellcheck disable=SC1090
-  . "$_adapter"
+  load_adapter "$_adapter"
   [ "${AGENT_DISCOVER_CWD:-0}" = "1" ] || return 1
   [ -n "${AGENT_SESSION_DIR:-}" ] && [ -d "$AGENT_SESSION_DIR" ] || return 1
 
-  # Codex stores JSONL session metadata on the first line. JSON-escape the two
-  # characters that can occur in a normal filesystem path and affect matching.
+  # JSON-escape the two characters that can occur in a normal filesystem path
+  # and affect matching. Rovo Dev calls the field `workspace`, codex `cwd`.
   _json_cwd="$(printf '%s' "$_cwd" | sed 's/\\/\\\\/g; s/"/\\"/g')"
-  _needle="\"cwd\":\"$_json_cwd\""
+  _key="${AGENT_SESSION_CWD_KEY:-cwd}"
+  _needle="\"$_key\":\"$_json_cwd\""
+  _needle_slash="\"$_key\":\"$_json_cwd/\""
   _list="$(mktemp "${TMPDIR:-/tmp}/agent-resume.XXXXXX")" || return 1
-  find "$AGENT_SESSION_DIR" -type f -name "*.$AGENT_SESSION_EXT" \
-    -print 2>/dev/null > "$_list"
+  if [ -n "${AGENT_SESSION_META_FILE:-}" ]; then
+    find "$AGENT_SESSION_DIR" -type f -name "$AGENT_SESSION_META_FILE" \
+      -print 2>/dev/null > "$_list"
+  else
+    find "$AGENT_SESSION_DIR" -type f -name "*.${AGENT_SESSION_EXT:-}" \
+      -print 2>/dev/null > "$_list"
+  fi
 
   _newest_file=""; _newest_time=0
   while IFS= read -r _file; do
-    # The cwd and optional source marker must be in session_meta, not in a
-    # later prompt that happens to mention the same text.
-    _meta="$(sed -n '1p' "$_file")"
-    printf '%s\n' "$_meta" | grep -F "$_needle" >/dev/null 2>&1 || continue
+    # The cwd and optional source marker must be in the session metadata, not
+    # in a later prompt that happens to mention the same text.
+    _meta="$(session_meta "$_file")"
+    if ! printf '%s\n' "$_meta" | grep -F "$_needle" >/dev/null 2>&1 &&
+       ! printf '%s\n' "$_meta" | grep -F "$_needle_slash" >/dev/null 2>&1; then
+      continue
+    fi
     if [ -n "${AGENT_SESSION_META_FILTER:-}" ]; then
       printf '%s\n' "$_meta" | grep -F "$AGENT_SESSION_META_FILTER" >/dev/null 2>&1 || continue
     fi
-    _mtime="$(file_mtime "$_file")"
+    if [ -n "${AGENT_SESSION_META_FILE:-}" ]; then
+      _mtime="$(newest_mtime_in_dir "$(dirname "$_file")")"
+    else
+      _mtime="$(file_mtime "$_file")"
+    fi
     if [ "$_mtime" -ge "$_newest_time" ]; then
       _newest_file="$_file"; _newest_time="$_mtime"
     fi
@@ -196,12 +251,17 @@ discover_cwd_entry() { # agent, cwd -> epoch<TAB>agent<TAB>cwd<TAB>session-id
   rm -f "$_list"
   [ -n "$_newest_file" ] || return 1
 
-  # Take the first exact "id" field (not "session_id" or "parent_thread_id").
-  _sid="$(sed -n '1p' "$_newest_file" | awk -F'"id":"' '
-    NF > 1 { split($2, part, "\""); print part[1]; exit }
-  ')"
+  if [ "${AGENT_SESSION_ID_FROM:-}" = "dirname" ]; then
+    # One directory per session, named for the id `--restore` takes.
+    _sid="$(basename "$(dirname "$_newest_file")")"
+  else
+    # First exact "id" field (not "session_id" or "parent_thread_id").
+    _sid="$(session_meta "$_newest_file" | awk -F'"id":"' '
+      NF > 1 { split($2, part, "\""); print part[1]; exit }
+    ')"
+  fi
   [ -n "$_sid" ] || return 1
-  printf '%s\n' "$_sid" | grep -Eq "^${AGENT_ID_REGEX}$" || return 1
+  printf '%s\n' "$_sid" | grep -Eq "^${AGENT_ID_REGEX:-.+}$" || return 1
   printf '%s\t%s\t%s\t%s\n' "$_newest_time" "$_agent" "$_cwd" "$_sid"
 }
 
@@ -282,7 +342,7 @@ fetch_tmux_plugins() {
 }
 
 cmd_install() {
-  agents="claude,codex"; do_tmux=1; do_shell=1; do_hook=1; dry=0
+  agents="claude,codex,rovodev"; do_tmux=1; do_shell=1; do_hook=1; dry=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --agents) agents="$2"; shift 2 ;;
@@ -354,13 +414,19 @@ cmd_install() {
   for ag in $agents; do
     IFS=$_OIFS
     [ -f "$HOME_DIR/adapters/$ag.conf" ] || { warn "no adapter for '$ag', skipping"; continue; }
-    if real="$(real_on_path "$ag")"; then
-      cp "$HOME_DIR/shim.sh" "$HOME_DIR/shims/$ag"
-      chmod +x "$HOME_DIR/shims/$ag"
-      ok "shim: $ag ${c_dim}-> $real${c_off}"
+    load_adapter "$HOME_DIR/adapters/$ag.conf"
+    ag_bin="${AGENT_BIN:-$ag}"
+    if real="$(real_on_path "$ag_bin")"; then
+      # The shim is named after the BINARY: rovodev is a subcommand of acli, so
+      # its shim must sit on PATH as `acli` (and pass every other acli
+      # subcommand straight through).
+      cp "$HOME_DIR/shim.sh" "$HOME_DIR/shims/$ag_bin"
+      chmod +x "$HOME_DIR/shims/$ag_bin"
+      note=""; [ "$ag_bin" = "$ag" ] || note=" ${c_dim}(as $ag_bin)${c_off}"
+      ok "shim: $ag$note ${c_dim}-> $real${c_off}"
       installed="$installed $ag"
     else
-      warn "'$ag' not found on PATH, skipping its shim"
+      warn "'$ag_bin' not found on PATH, skipping the $ag shim"
     fi
     IFS=,
   done
@@ -549,9 +615,9 @@ cmd_resume() {
     entry_cwd="$(printf '%s' "$entry" | cut -f3)"
     sid="$(printf '%s' "$entry" | cut -f4)"
     [ -f "$HOME_DIR/adapters/$agent.conf" ] || die "no adapter for '$agent'"
-    # shellcheck disable=SC1090
-    . "$HOME_DIR/adapters/$agent.conf"
-    real="$(real_on_path "$agent")" || die "'$agent' not found on PATH"
+    load_adapter "$HOME_DIR/adapters/$agent.conf"
+    bin="${AGENT_BIN:-$agent}"
+    real="$(real_on_path "$bin")" || die "'$bin' not found on PATH"
     # A session recorded under one of this directory's worktrees must be
     # resumed back INTO that worktree, so re-add the worktree flag. Resuming
     # from inside the worktree itself needs no flag (cwd already matches).
@@ -561,19 +627,31 @@ cmd_resume() {
         "$cwd/$AGENT_WORKTREE_DIR/"*) wt_name="${entry_cwd#"$cwd/$AGENT_WORKTREE_DIR/"}" ;;
       esac
     fi
-    # if the session file is gone, fall through to the resume-last fallback
-    session_name="${AGENT_SESSION_FILE_PREFIX:-}$sid.$AGENT_SESSION_EXT"
-    if [ -z "$AGENT_SESSION_DIR" ] || [ ! -d "$AGENT_SESSION_DIR" ] || \
-       find "$AGENT_SESSION_DIR" -name "$session_name" -print 2>/dev/null | grep -q .; then
+    # if the session store entry is gone, fall through to the resume-last
+    # fallback. One file per session (claude, codex) or one directory per
+    # session (rovodev); keep in sync with session_exists in lib/shim.sh.
+    if [ -n "${AGENT_SESSION_META_FILE:-}" ]; then
+      found="$(find "$AGENT_SESSION_DIR" -type d -name "$sid" -print 2>/dev/null | head -n1)"
+    else
+      session_name="${AGENT_SESSION_FILE_PREFIX:-}$sid.${AGENT_SESSION_EXT:-}"
+      found="$(find "$AGENT_SESSION_DIR" -name "$session_name" -print 2>/dev/null | head -n1)"
+    fi
+    if [ -z "${AGENT_SESSION_DIR:-}" ] || [ ! -d "$AGENT_SESSION_DIR" ] || [ -n "$found" ]; then
       bound_note=""; [ "$bound" = "1" ] && bound_note=" (this pane's session)"
+      # An agent whose id we cannot bake at launch has no ledger entry from the
+      # shim, so resuming here is the moment this pane claims the session.
+      if [ "${AGENT_BIND_ON_EXIT:-0}" = "1" ] && [ "$bound" = "0" ] && [ -n "$tid" ]; then
+        { printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%s 2>/dev/null || echo 0)" \
+            "$agent" "$entry_cwd" "$sid" "$tid" >> "$ledger"; } 2>/dev/null || true
+      fi
       if [ -n "$wt_name" ]; then
         say "${c_dim}resuming $agent ${sid%%-*}… in worktree $wt_name$bound_note${c_off}"
         # shellcheck disable=SC2086
-        exec "$real" $AGENT_RESUME_FLAG "$sid" "$wt_flag" "$wt_name"
+        exec "$real" ${AGENT_SUBCOMMAND:-} $AGENT_RESUME_FLAG "$sid" "$wt_flag" "$wt_name"
       fi
       say "${c_dim}resuming $agent ${sid%%-*}… in $cwd$bound_note${c_off}"
       # shellcheck disable=SC2086
-      exec "$real" $AGENT_RESUME_FLAG "$sid"
+      exec "$real" ${AGENT_SUBCOMMAND:-} $AGENT_RESUME_FLAG "$sid"
     fi
     warn "recorded $agent session no longer exists; falling back"
     want="$agent"
@@ -581,17 +659,18 @@ cmd_resume() {
 
   # Fallback: no recorded session. Use the agent's own "resume last" if we know it.
   if [ -n "$want" ] && [ -f "$HOME_DIR/adapters/$want.conf" ]; then
-    # shellcheck disable=SC1090
-    . "$HOME_DIR/adapters/$want.conf"
-    real="$(real_on_path "$want")" || die "'$want' not found on PATH"
+    load_adapter "$HOME_DIR/adapters/$want.conf"
+    bin="${AGENT_BIN:-$want}"
+    real="$(real_on_path "$bin")" || die "'$bin' not found on PATH"
     [ -n "${AGENT_RESUME_LAST:-}" ] || die "no recorded session and no resume-last for '$want'"
     say "${c_dim}no recorded session; resuming $want's most recent${c_off}"
     # shellcheck disable=SC2086
-    exec "$real" $AGENT_RESUME_LAST
+    exec "$real" ${AGENT_SUBCOMMAND:-} $AGENT_RESUME_LAST
   fi
 
   die "no recorded session for $cwd.
-  Start one by just running an agent (e.g. ${c_bold}claude${c_off} or ${c_bold}codex${c_off}), or name it: ${c_bold}agent-resume codex${c_off}"
+  Start one by just running an agent (e.g. ${c_bold}claude${c_off}, ${c_bold}codex${c_off}, or
+  ${c_bold}acli rovodev run${c_off}), or name it: ${c_bold}agent-resume rovodev${c_off}"
 }
 
 case "${1:-}" in

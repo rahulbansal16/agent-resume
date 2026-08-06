@@ -5,6 +5,50 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-08-06
+
+Third agent: Atlassian's Rovo Dev CLI, with the same per-pane binding claude
+gets rather than the best-effort treatment codex has.
+
+### Added
+- **Rovo Dev CLI support** (`adapters/rovodev.conf`), with the same per-pane
+  binding claude gets. Rovo Dev is not a binary of its own — it is
+  `acli rovodev run`, one subcommand of the Atlassian CLI — and it chooses its
+  own session ids, so neither of the existing mechanisms applied:
+  - **`AGENT_SUBCOMMAND`** lets an adapter own one subcommand of a shared
+    binary. The rovodev shim installs on PATH as `acli` and matches the first
+    two arguments before inspecting anything else, so `acli jira`,
+    `acli confluence`, `acli admin` and `acli rovodev auth` `exec` into the
+    real binary untouched.
+  - **`AGENT_BIND_ON_EXIT`** binds a session the shim could not name in
+    advance. It snapshots `~/.rovodev/sessions` either side of the run and
+    records whichever session that run actually opened or touched against this
+    pane — including on a `--restore` run, so the pane that resumes a session
+    owns it. The snapshot is compared entry by entry rather than against a
+    launch timestamp, because whole-second mtimes cannot tell a session opened
+    during the run from one opened in the same second just before it.
+  - **`AGENT_POSITIONAL_IS_PRINT` / `AGENT_VALUE_FLAGS`** recognise
+    `acli rovodev run "<instruction>"` as a one-shot, so it never claims the
+    pane's binding, without mistaking `--restore <uuid>` for an instruction.
+  - Ledger entries are filed under the workspace the session records rather
+    than `$PWD`, so a `--worktree` run is bound to the worktree it ran in.
+  - `sessions.persistenceDir` in `~/.rovodev/config.yml` is honoured.
+- **Directory-shaped session stores.** Discovery and the
+  session-still-exists check now handle one directory per session
+  (`<sessions>/<uuid>/metadata.json`) alongside one file per session, via
+  `AGENT_SESSION_META_FILE`, `AGENT_SESSION_CWD_KEY` and
+  `AGENT_SESSION_ID_FROM`. Freshness comes from the newest file anywhere in
+  the session directory, since `metadata.json` is written once at creation.
+  Metadata matching tolerates pretty-printed JSON.
+
+### Fixed
+- **Adapter values leaked between adapters.** Adapters are key=value files
+  sourced into one shell and none of them sets every key, so during discovery
+  (which walks them all) a value from the previously sourced adapter stayed
+  visible to the next — codex's `AGENT_SESSION_FILE_PREFIX` would have been
+  applied to any adapter that omits it. Each adapter now loads into a cleared
+  namespace.
+
 ## [0.4.1] - 2026-08-02
 
 ### Fixed
@@ -179,7 +223,8 @@ Initial release.
   TOML-style file, no code changes.
 - Zero runtime dependencies (POSIX sh); tests run without tmux or a real agent.
 
-[Unreleased]: https://github.com/rahulbansal16/agent-resume/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/rahulbansal16/agent-resume/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/rahulbansal16/agent-resume/compare/v0.4.1...v0.5.0
 [0.2.2]: https://github.com/rahulbansal16/agent-resume/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/rahulbansal16/agent-resume/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/rahulbansal16/agent-resume/compare/v0.1.3...v0.2.0
